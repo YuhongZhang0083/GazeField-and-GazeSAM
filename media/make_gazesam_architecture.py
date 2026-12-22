@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Network-architecture figure for GazeSAM (README).
+"""GazeSAM network architecture, drawn as feature-map blocks (README figure).
 
     pip install numpy matplotlib opencv-python onnxruntime
     python make_gazesam_architecture.py <outdir> [path/to/FastSAM_s_pupil_INT8_320.onnx]
 
-Writes gazesam_architecture.png and gazesam_architecture.pdf. The layer sizes are those
-of the released ONNX models (FastSAM-s, i.e. the YOLOv8s-seg architecture, 320 x 320 input).
-The prototypes, mask coefficients and mask shown are computed by the released INT8 model on
-a synthetic eye image drawn below, so no recorded eye image is used.
+Writes gazesam_architecture.png and gazesam_architecture.pdf. Each block is a feature map of the
+released ONNX model (FastSAM-s, i.e. the YOLOv8s-seg architecture, 320 x 320 input): its height
+and depth grow with the spatial size and its width with the number of channels (square-root scale).
+The prototypes, coefficients and mask are computed by the released INT8 model on a synthetic eye
+image drawn below, so no recorded eye image is used.
 """
 import os
 import sys
@@ -15,20 +16,27 @@ import sys
 import cv2
 import matplotlib
 matplotlib.use("Agg")
+import matplotlib.patheffects as pe
 import matplotlib.pyplot as plt
 import numpy as np
 import onnxruntime as ort
-from matplotlib.patches import FancyArrowPatch, FancyBboxPatch, Polygon, Rectangle
+from matplotlib.patches import Circle, FancyArrowPatch, Polygon, Rectangle
+from matplotlib.path import Path
+from matplotlib.transforms import Affine2D
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = sys.argv[1] if len(sys.argv) > 1 else "."
 MODEL = sys.argv[2] if len(sys.argv) > 2 else os.path.join(HERE, "..", "gazesam", "models",
                                                           "FastSAM_s_pupil_INT8_320.onnx")
-plt.rcParams.update({"font.family": "DejaVu Sans", "font.size": 9.5, "pdf.fonttype": 42})
+plt.rcParams.update({"font.family": "serif", "font.serif": ["cmr10"], "mathtext.fontset": "cm",
+                     "axes.formatter.use_mathtext": True, "font.size": 9, "pdf.fonttype": 42})
 
-INK, MUTED, PANEL, EDGE = "#222222", "#6b6b6b", "#f4f5f7", "#c9ccd2"
-INT8, INT8_D, INT8_T = "#5b8fd0", "#3f6fae", "#8fb4e3"      # front, side, top faces
-FP32, MASK = "#f08c2e", "#3fc46a"
+# PlotNeuralNet colours
+CONV, CONV2 = "#ffcc66", "#ffaa55"       # convolution, C2f / SPPF band (INT8)
+UP = "#4f86c6"                           # upsampling (FP32)
+DET = "#e8a3a3"                          # detection outputs
+MASKC = "#9b59b6"                        # mask assembly (FP32)
+INK = "#1a1a1a"
 
 
 # ------------------------------------------------------------------ data
@@ -55,7 +63,7 @@ def synth_eye(size=320, pupil=(172, 150), r_pupil=26, r_iris=60, seed=0):
 
 
 def run_gazesam(img):
-    """Best candidate of the released model: coefficients, prototypes, mask, box and centroid."""
+    """Best candidate of the released model: coefficients, prototypes, mask and centroid."""
     sess = ort.InferenceSession(MODEL, providers=["CPUExecutionProvider"])
     x = np.repeat((img.astype(np.float32) / 255.0)[None, None], 3, axis=1)
     out0, out1 = sess.run(None, {sess.get_inputs()[0].name: x})
@@ -63,193 +71,233 @@ def run_gazesam(img):
     i = int(np.argmax(pred[4]))
     cx, cy, w, h = pred[:4, i]
     coef = pred[5:, i]
-    logits = cv2.resize((coef @ proto.reshape(32, -1)).reshape(80, 80), img.shape[::-1])
-    prob = 1 / (1 + np.exp(-logits))
+    prob = 1 / (1 + np.exp(-cv2.resize((coef @ proto.reshape(32, -1)).reshape(80, 80), img.shape[::-1])))
     box = np.zeros_like(prob)
     box[int(cy - h / 2):int(cy + h / 2) + 1, int(cx - w / 2):int(cx + w / 2) + 1] = 1
     mask = prob * box >= 0.5
     ys, xs = np.nonzero(mask)
-    return coef, proto, mask, (cx, cy, w, h), (xs.mean(), ys.mean())
+    return coef, proto, mask, (xs.mean(), ys.mean())
 
 
-# ------------------------------------------------------------------ drawing helpers
-def panel(ax, x0, y0, x1, y1, title, sub=None):
-    ax.add_patch(FancyBboxPatch((x0, y0), x1 - x0, y1 - y0, boxstyle="round,pad=0,rounding_size=1.2",
-                                fc=PANEL, ec=EDGE, lw=1.0, zorder=0))
-    ax.text((x0 + x1) / 2, y1 - 1.3, title, ha="center", va="top", fontsize=11, weight="bold", color=INK)
-    if sub:
-        ax.text((x0 + x1) / 2, y1 - 3.6, sub, ha="center", va="top", fontsize=8.5, color=MUTED)
+# ------------------------------------------------------------------ drawing
+def hs(s):           # drawn height of a feature map with spatial size s
+    return 0.9 * np.sqrt(s)
 
 
-def slab(ax, xc, y, w, t):
-    """Feature map as a 3D slab: width ~ spatial size, thickness ~ channels. Returns (x0, y0, x1, y1)."""
-    dx, dy = 0.35 * w, 0.26 * w
-    x0, x1 = xc - w / 2, xc + w / 2
-    ax.add_patch(Polygon([(x0, y + t), (x1, y + t), (x1 + dx, y + t + dy), (x0 + dx, y + t + dy)],
-                         fc=INT8_T, ec="white", lw=0.6, zorder=3))
-    ax.add_patch(Polygon([(x1, y), (x1 + dx, y + dy), (x1 + dx, y + t + dy), (x1, y + t)],
-                         fc=INT8_D, ec="white", lw=0.6, zorder=3))
-    ax.add_patch(Rectangle((x0, y), w, t, fc=INT8, ec="white", lw=0.6, zorder=3))
-    return x0, y, x1 + dx, y + t + dy
+def wc(c):           # drawn width of a feature map with c channels
+    return 0.21 * np.sqrt(c)
 
 
-def arrow(ax, p, q, color=INK, lw=1.3, style="-|>", rad=0.0, z=4):
-    ax.add_patch(FancyArrowPatch(p, q, arrowstyle=style, mutation_scale=10, color=color, lw=lw,
-                                 connectionstyle=f"arc3,rad={rad}", zorder=z, shrinkA=0, shrinkB=0))
+def dvec(h, k=0.42):
+    return np.array([k * h, 0.62 * k * h])
 
 
-def chip(ax, x, y, w, h, text, fc, fs=8.3, tc="white"):
-    ax.add_patch(FancyBboxPatch((x, y), w, h, boxstyle="round,pad=0,rounding_size=0.5", fc=fc, ec="none", zorder=3))
-    ax.text(x + w / 2, y + h / 2, text, ha="center", va="center", fontsize=fs, color=tc, zorder=4)
+def shade(color, f):
+    c = np.array(matplotlib.colors.to_rgb(color))
+    return tuple(np.clip(c * f if f < 1 else c + (1 - c) * (f - 1), 0, 1))
 
 
-def inset(fig, ax, x0, y0, x1, y1):
-    """Axes placed at data coordinates of ax."""
-    (fx0, fy0), (fx1, fy1) = fig.transFigure.inverted().transform(ax.transData.transform([(x0, y0), (x1, y1)]))
-    a = fig.add_axes([fx0, fy0, fx1 - fx0, fy1 - fy0])
-    a.set_xticks([]); a.set_yticks([])
-    return a
+def box(ax, x, yc, w, h, color, z=3, alpha=0.92):
+    """3D block; returns (x_left, y_bottom, x_right_incl_depth, y_top_incl_depth)."""
+    dx, dy = dvec(h)
+    y0, y1 = yc - h / 2, yc + h / 2
+    kw = dict(ec=INK, lw=0.45, alpha=alpha, zorder=z)
+    ax.add_patch(Polygon([(x, y1), (x + w, y1), (x + w + dx, y1 + dy), (x + dx, y1 + dy)], fc=shade(color, 1.25), **kw))
+    ax.add_patch(Polygon([(x + w, y0), (x + w + dx, y0 + dy), (x + w + dx, y1 + dy), (x + w, y1)], fc=shade(color, 0.78), **kw))
+    ax.add_patch(Rectangle((x, y0), w, h, fc=color, **kw))
+    return x, y0, x + w + dx, y1 + dy
 
 
-# ------------------------------------------------------------------ figure
+def stage(ax, x, yc, s, c, band=CONV2):
+    """Backbone/neck stage: convolution part and C2f band."""
+    h, w = hs(s), wc(c)
+    box(ax, x, yc, 0.4 * w, h, CONV)
+    b = box(ax, x + 0.4 * w, yc, 0.6 * w, h, band)
+    return (x, b[1], b[2], b[3]), x + w
+
+
+def dims(ax, b, s, c, front_right):
+    """Spatial size along the bottom depth edge, channels under the front face."""
+    x0, y0 = b[0], b[1]
+    dx, dy = dvec(hs(s))
+    ang = np.degrees(np.arctan2(dy, dx))
+    ax.text(front_right + dx / 2 + 0.25, y0 + dy / 2 - 0.25, f"{s}", ha="center", va="top", fontsize=7.5,
+            rotation=ang, rotation_mode="anchor", color=INK)
+    ax.text((x0 + front_right) / 2, y0 - 0.4, f"{c}", ha="center", va="top", fontsize=7.5, color=INK)
+
+
+def plane(ax, img, x, yc, h, k=0.75, cmap="gray", z=3, vmin=None, vmax=None):
+    """Image drawn as a slanted plane (width along the depth axis)."""
+    dx, dy = dvec(h, k)
+    T = Affine2D(np.array([[dx, 0, x], [dy, h, yc - h / 2], [0, 0, 1]])) + ax.transData
+    im = ax.imshow(img, extent=(0, 1, 0, 1), cmap=cmap, vmin=vmin, vmax=vmax, zorder=z, interpolation="bilinear")
+    im.set_transform(T)
+    ax.add_patch(Polygon([(x, yc - h / 2), (x + dx, yc - h / 2 + dy), (x + dx, yc + h / 2 + dy), (x, yc + h / 2)],
+                         fill=False, ec=INK, lw=0.5, zorder=z + 0.1))
+    return x, yc - h / 2, x + dx, yc + h / 2 + dy
+
+
+def arrow(ax, p, q, lw=0.8, z=2, color=INK):
+    ax.add_patch(FancyArrowPatch(p, q, arrowstyle="-|>", mutation_scale=7, lw=lw, color=color, zorder=z,
+                                 shrinkA=0, shrinkB=0))
+
+
+def skip(ax, x1, y1, x2, y2, level):
+    """Concatenation skip drawn above the blocks, with a white halo where lines cross."""
+    path = Path([(x1, y1), (x1, level), (x2, level), (x2, y2)])
+    a = FancyArrowPatch(path=path, arrowstyle="-|>", mutation_scale=7, lw=0.75, color="#555555", zorder=1.5)
+    a.set_path_effects([pe.Stroke(linewidth=3.2, foreground="white"), pe.Normal()])
+    ax.add_patch(a)
+
+
 def main():
     img = synth_eye()
-    coef, proto, mask, (bx, by, bw, bh), (mx, my) = run_gazesam(img)
+    coef, proto, mask, (mx, my) = run_gazesam(img)
+    S = {"C1": 160, "C2": 80, "C3": 40, "C4": 20, "C5": 10, "U4": 20, "U3": 40, "D4": 20, "D5": 10}
+    GAP = 2.0
 
-    W, H = 122.0, 52.0
-    fig = plt.figure(figsize=(12.2, 5.2))
+    fig = plt.figure(figsize=(12.0, 5.6))
     ax = fig.add_axes([0, 0, 1, 1])
-    ax.set_xlim(0, W); ax.set_ylim(0, H); ax.set_aspect("equal"); ax.axis("off")
+    ax.set_aspect("equal"); ax.axis("off")
 
-    # rows: feature-map levels share a height across backbone, neck and head
-    ROW = {"s1": 7.0, "s2": 14.2, "P3": 21.6, "P4": 29.4, "P5": 37.0}
-    BB = {"s1": (14.0, 0.7, "160²×32"), "s2": (11.0, 1.0, "80²×64"), "P3": (8.5, 1.4, "40²×128"),
-          "P4": (6.6, 1.9, "20²×256"), "P5": (5.0, 2.5, "10²×512")}
+    # ---------------- top row: input, backbone, neck
+    yc = 0.0
+    inp = plane(ax, img, 0.0, yc, hs(320), k=0.6)
+    dxi, dyi = dvec(hs(320), 0.6)
+    ax.text(dxi / 2 + 0.25, yc - hs(320) / 2 + dyi / 2 - 0.25, "320", ha="center", va="top", fontsize=7.5,
+            rotation=np.degrees(np.arctan2(dyi, dxi)), rotation_mode="anchor")
+    ax.text(dxi / 2, yc - hs(320) / 2 - 1.0, "eye crop", ha="center", va="top", fontsize=8.5)
+    blocks = {}
+    prev = (inp[2] + 0.2, yc)
+    x = inp[2] + GAP
 
-    # input
-    a = inset(fig, ax, 1.0, 6.0, 13.0, 18.0)
-    a.imshow(img, cmap="gray", vmin=0, vmax=255)
-    for sp in a.spines.values():
-        sp.set_color(EDGE)
-    ax.text(7.0, 19.0, "Input", ha="center", va="bottom", fontsize=11, weight="bold", color=INK)
-    ax.text(7.0, 5.2, "IR eye crop\n320 × 320", ha="center", va="top", fontsize=9, color=INK)
-    arrow(ax, (13.4, 8.2), (21.6, 8.2))
+    def up_slab(x, s):
+        box(ax, x, yc, 0.38, hs(s), UP, alpha=0.85)
+        return x + 0.38 + dvec(hs(s))[0]
 
-    # backbone
-    panel(ax, 15.0, 3.5, 44.0, 46.0, "Backbone", "Conv + C2f blocks, SPPF")
-    xb = 30.0
-    bb = {}
-    for k in ("s1", "s2", "P3", "P4", "P5"):
-        w, t, lab = BB[k]
-        bb[k] = slab(ax, xb, ROW[k], w, t)
-        if k == "s1":
-            ax.text(xb, ROW[k] - 0.6, lab, ha="center", va="top", fontsize=8, color=MUTED)
-        else:
-            ax.text(bb[k][0] - 0.7, ROW[k] + t / 2, lab, ha="right", va="center", fontsize=8, color=MUTED)
-    order = ["s1", "s2", "P3", "P4", "P5"]
-    for lo, hi in zip(order[:-1], order[1:]):
-        arrow(ax, (xb + 1.0, bb[lo][3] + 0.2), (xb + 1.0, ROW[hi] - 0.2), color=MUTED, lw=0.9)
-    ax.text(xb + 2.0, (bb["s1"][3] + ROW["s2"]) / 2, "stride 2", ha="left", va="center", fontsize=7.5,
-            color=MUTED)
+    for name, c, upsample in (("C1", 32, False), ("C2", 64, False), ("C3", 128, False), ("C4", 256, False),
+                              ("C5", 512, False), ("U4", 256, True), ("U3", 128, True), ("D4", 256, False),
+                              ("D5", 512, False)):
+        arrow(ax, prev, (x - 0.15, yc))
+        if upsample:
+            xe = up_slab(x, S[name])
+            arrow(ax, (xe + 0.05, yc), (xe + 0.75, yc), lw=0.6)
+            x = xe + 0.9
+        b, fr = stage(ax, x, yc, S[name], c)
+        dims(ax, b, S[name], c, fr)
+        blocks[name] = (b, fr)
+        prev = (b[2] + 0.15, yc)
+        x = b[2] + GAP
 
-    # neck
-    panel(ax, 46.0, 3.5, 67.0, 46.0, "Neck", "PAN-FPN fusion")
-    xn = 55.0
-    nb = {}
-    for k in ("P3", "P4", "P5"):
-        w, t, lab = BB[k]
-        nb[k] = slab(ax, xn, ROW[k], w, t)
-        arrow(ax, (bb[k][2] + 0.3, ROW[k] + t / 2), (nb[k][0] - 0.3, ROW[k] + t / 2), color=INT8_D, lw=1.1)
-        ax.text((bb[k][2] + nb[k][0]) / 2 + 0.6, ROW[k] + t / 2 + 0.5, k, ha="center", va="bottom", fontsize=9,
-                weight="bold", color=INT8_D)
-    for hi, lo in (("P5", "P4"), ("P4", "P3")):
-        arrow(ax, (xn - 1.8, ROW[hi] - 0.2), (xn - 1.8, nb[lo][3] + 0.2), color=MUTED, lw=0.9)
-        arrow(ax, (xn + 2.6, nb[lo][3] + 0.2), (xn + 2.6, ROW[hi] - 0.2), color=MUTED, lw=0.9)
-    ax.text(xn - 2.4, (ROW["P4"] + nb["P3"][3]) / 2, "2× up", ha="right", va="center", fontsize=7.5, color=MUTED)
-    ax.text(xn + 3.2, (ROW["P4"] + nb["P3"][3]) / 2, "stride 2", ha="left", va="center", fontsize=7.5,
-            color=MUTED)
-    ax.text(xn, 10.5, "each level fuses\ncoarse and fine features", ha="center", va="center", fontsize=8,
-            color=MUTED)
+    def top(name):
+        b, fr = blocks[name]
+        return (b[0] + fr) / 2, b[1] + hs(S[name])
 
-    # head
-    panel(ax, 69.0, 3.5, 101.0, 46.0, "Segmentation head", "decoupled branches at P3, P4, P5")
-    hx = 71.0
-    for k in ("P3", "P4", "P5"):
-        y = ROW[k] + BB[k][1] / 2 - 1.1
-        arrow(ax, (nb[k][2] + 0.3, y + 1.1), (hx + 2.4, y + 1.1), color=INT8_D, lw=1.1)
-        ax.text(hx + 0.2, y + 2.6, k, ha="left", va="bottom", fontsize=8, weight="bold", color=INT8_D)
-        chip(ax, hx + 2.6, y, 6.6, 2.2, "box 4×16", INT8)
-        chip(ax, hx + 9.6, y, 6.4, 2.2, "pupil score", INT8, fs=7.8)
-        chip(ax, hx + 16.4, y, 6.8, 2.2, "32 coeff.", INT8)
-        chip(ax, hx + 23.6, y, 4.0, 2.2, "DFL", "#98a2ad", fs=7.8)
-    ax.text(85.0, ROW["P3"] - 2.0, "40² + 20² + 10² = 2,100 candidates", ha="center", fontsize=8, color=MUTED)
-    # proto branch
-    py = 4.8
-    chip(ax, hx + 2.6, py + 7.4, 6.8, 2.2, "Conv 3×3", INT8)
-    chip(ax, hx + 2.6, py + 4.2, 6.8, 2.2, "2× up", FP32)
-    chip(ax, hx + 2.6, py + 1.0, 6.8, 2.2, "Conv ×2", INT8)
-    arrow(ax, (hx + 6.0, py + 7.3), (hx + 6.0, py + 6.5), color=MUTED, lw=0.8)
-    arrow(ax, (hx + 6.0, py + 4.1), (hx + 6.0, py + 3.3), color=MUTED, lw=0.8)
-    ax.text(hx + 0.2, py + 10.4, "Proto branch (from P3)", ha="left", va="bottom", fontsize=8.5, weight="bold",
-            color=INK)
-    arrow(ax, (nb["P3"][2] - 1.0, ROW["P3"] - 0.3), (hx + 2.4, py + 8.5), color=INT8_D, lw=1.1, rad=0.2)
-    order_k = np.argsort(-np.abs(coef) * proto.reshape(32, -1).std(1))[:8]
-    tx0, ty0, ts = hx + 11.0, py + 0.6, 3.6
-    for j, kidx in enumerate(order_k):
-        r, c = divmod(j, 4)
-        x0t, y0t = tx0 + c * (ts + 0.3), ty0 + (1 - r) * (ts + 0.3)
-        t = inset(fig, ax, x0t, y0t, x0t + ts, y0t + ts)
-        pk = proto[kidx]
-        t.imshow(pk, cmap="gray", vmin=np.percentile(pk, 1), vmax=np.percentile(pk, 99))
-        for sp in t.spines.values():
-            sp.set_color(EDGE); sp.set_linewidth(0.6)
-    ax.text(tx0 + 2 * (ts + 0.3) - 0.15, py + 8.6, "32 prototype masks, 80 × 80", ha="center", va="bottom",
-            fontsize=8, color=MUTED)
-    arrow(ax, (hx + 9.6, py + 2.1), (tx0 - 0.3, py + 2.1), color=MUTED, lw=0.8)
+    for src, dst, level, dxs, dxd in (("C4", "U4", 7.0, 0.0, -0.5), ("C3", "U3", 8.8, 0.0, 0.0),
+                                      ("U4", "D4", 7.0, 0.5, 0.0), ("C5", "D5", 10.6, 0.0, 0.0)):
+        (x1, y1), (x2, y2) = top(src), top(dst)
+        skip(ax, x1 + dxs, y1 + 0.2, x2 + dxd, y2 + 0.25, level)
+    ax.text((blocks["C1"][0][0] + blocks["C5"][0][2]) / 2, 12.6, "backbone", ha="center", va="center",
+            fontsize=10)
+    ax.text((blocks["U4"][0][0] - 2.5 + blocks["D5"][0][2]) / 2, 12.6, "neck (PAN-FPN)", ha="center",
+            va="center", fontsize=10)
 
-    # mask assembly
-    panel(ax, 103.0, 3.5, 121.0, 46.0, "Mask → pupil center", None)
-    arrow(ax, (101.0, 33.5), (104.0, 33.5), color=INK)
-    arrow(ax, (101.0, 10.0), (104.6, 13.0), color=INK)
-    ax.text(112.0, 42.2, "best candidate:\n32 coefficients c", ha="center", va="top", fontsize=8.5, color=INK)
-    b = inset(fig, ax, 104.5, 30.5, 119.5, 36.5)
-    b.bar(np.arange(32), coef, color=["#444444" if v > 0 else "#a9a9a9" for v in coef], width=0.8)
-    b.axhline(0, color=MUTED, lw=0.6)
-    b.set_xlim(-1, 32)
-    for s in ("top", "right", "left"):
-        b.spines[s].set_visible(False)
-    b.spines["bottom"].set_visible(False)
-    b.patch.set_alpha(0)
-    ax.text(112.0, 27.8, "mask = σ(Σ cₖ Pₖ)\ninside the box, ≥ 0.5", ha="center", va="top", fontsize=9, color=INK)
-    m = inset(fig, ax, 105.0, 8.0, 119.0, 22.0)
+    # ---------------- middle row: detection outputs (box 4, score 1, coefficients 32 per cell)
+    ym = -13.0
+    det = []
+    for k, lab in (("U3", "P3"), ("D4", "P4"), ("D5", "P5")):
+        b, fr = blocks[k]
+        xm = (b[0] + fr) / 2 + 1.3
+        arrow(ax, (xm, b[1] - 1.2), (xm, ym + hs(S[k]) / 2 + 0.2))
+        ax.text(xm + 0.4, (b[1] - 1.2 + ym + hs(S[k]) / 2) / 2, lab, ha="left", va="center", fontsize=8.5,
+                style="italic")
+        db = box(ax, xm - wc(37) / 2, ym, wc(37), hs(S[k]), DET)
+        ax.text(xm, db[1] - 0.4, "37", ha="center", va="top", fontsize=7.5)
+        det.append(db)
+    ax.text((det[0][0] + det[2][2]) / 2, ym - hs(40) / 2 - 2.0, "per cell: box 4, score 1, coeff. 32",
+            ha="center", va="top", fontsize=8)
+    # coefficient vector of the selected candidate
+    cell = 0.32
+    cvx = det[2][2] + 9.0
+    cvy0 = ym - 16 * cell
+    cn = np.clip(coef / np.abs(coef).max(), -1, 1)
+    for j, v in enumerate(cn[::-1]):
+        ax.add_patch(Rectangle((cvx, cvy0 + j * cell), 0.9, cell, fc=plt.get_cmap("RdBu_r")(0.5 + 0.5 * v),
+                               ec=INK, lw=0.25, zorder=3))
+    ax.text(cvx + 1.4, ym, r"$c$", ha="left", va="center", fontsize=10)
+    ax.text(cvx + 0.45, cvy0 + 32 * cell + 0.6, "best of\n2,100", ha="center", va="bottom", fontsize=8)
+    for j, db in enumerate(det):                      # P3, P4, P5 outputs are concatenated
+        y_out = db[1] + 0.5
+        a = FancyArrowPatch((db[2] - 0.4, y_out), (cvx - 0.25, ym - 0.4 * (2 - j)), arrowstyle="-|>",
+                            mutation_scale=7, lw=0.6, color=INK, connectionstyle=f"arc3,rad={0.16 + 0.06 * (2 - j)}",
+                            zorder=1.8, shrinkA=0, shrinkB=0)
+        a.set_path_effects([pe.Stroke(linewidth=2.6, foreground="white"), pe.Normal()])
+        ax.add_patch(a)
+
+    # ---------------- bottom row: proto branch and mask assembly
+    yb = -29.0
+    b3, fr3 = blocks["U3"]
+    xs = b3[0] + 0.25
+    ax.plot([xs, xs, xs + 1.8], [b3[1] - 0.15, yb, yb], color=INK, lw=0.8, zorder=2)
+    pb, pfr = stage(ax, xs + 2.0, yb, 40, 128, band=CONV)
+    arrow(ax, (pb[2] + 0.15, yb), (pb[2] + 1.3, yb))
+    xe = pb[2] + 1.45
+    box(ax, xe, yb, 0.38, hs(80), UP, alpha=0.85)
+    xe2 = xe + 0.38 + dvec(hs(80))[0]
+    arrow(ax, (xe2 + 0.05, yb), (xe2 + 1.6, yb))
+    # prototypes: a stack of planes, four of the 32 shown
+    order = np.argsort(-np.abs(coef) * proto.reshape(32, -1).std(1))[:4][::-1]
+    px = xe2 + 1.8
+    hp = hs(80) * 1.1
+    for j, kidx in enumerate(order):
+        p = proto[kidx]
+        pl = plane(ax, p, px + 2.3 * j, yb, hp, k=0.75, z=3 + j, vmin=np.percentile(p, 1),
+                   vmax=np.percentile(p, 99))
+    dxp, dyp = dvec(hp, 0.75)
+    ax.text(px + 2.3 * 3 + dxp / 2 + 0.25, yb - hp / 2 + dyp / 2 - 0.25, "80", ha="center", va="top",
+            fontsize=7.5, rotation=np.degrees(np.arctan2(dyp, dxp)), rotation_mode="anchor")
+    ax.text(px + 3.45, yb - hp / 2 - 1.2, "32 prototypes $P_k$", ha="center", va="top", fontsize=8.5)
+    # combination node
+    nx = cvx + 0.45
+    ax.add_patch(Circle((nx, yb), 1.4, fc="white", ec=MASKC, lw=1.0, zorder=3))
+    ax.text(nx, yb - 0.05, r"$\Sigma$", ha="center", va="center", fontsize=10, color=MASKC, zorder=4)
+    arrow(ax, (pl[2] + 0.3, yb), (nx - 1.5, yb))
+    arrow(ax, (nx, cvy0 - 0.2), (nx, yb + 1.5))
+    # mask and pupil centre
     rgb = np.repeat(img[..., None], 3, axis=2).astype(np.float32)
-    rgb[mask] = 0.45 * rgb[mask] + 0.55 * np.array([63, 196, 106])
-    cx0 = int(np.clip(bx - 80, 0, img.shape[1] - 160))     # zoom on the pupil
-    cy0 = int(np.clip(by - 80, 0, img.shape[0] - 160))
-    m.imshow(rgb.astype(np.uint8)[cy0:cy0 + 160, cx0:cx0 + 160])
-    m.add_patch(Rectangle((bx - bw / 2 - cx0, by - bh / 2 - cy0), bw, bh, fill=False, ec="#ffd23f", lw=1.2))
-    m.plot(mx - cx0, my - cy0, "+", color="white", ms=10, mew=2.0)
-    ax.text(105.3, 21.6, "zoom", ha="left", va="top", fontsize=7, color="#eeeeee")
-    for s in m.spines.values():
-        s.set_color(EDGE)
-    ax.text(112.0, 7.4, "pupil center (+) = centroid\n→ GazeField lookup", ha="center", va="top",
-            fontsize=8.5, color=INK)
+    rgb[mask] = 0.35 * rgb[mask] + 0.65 * np.array([255, 196, 40])
+    c0x, c0y = int(np.clip(mx - 80, 0, 160)), int(np.clip(my - 80, 0, 160))
+    crop = rgb.astype(np.uint8)[c0y:c0y + 160, c0x:c0x + 160]
+    arrow(ax, (nx + 1.5, yb), (nx + 4.2, yb), color=MASKC)
+    ax.text(nx + 2.85, yb + 0.7, r"$\sigma$", ha="center", va="bottom", fontsize=9, color=MASKC)
+    hm = hs(80) * 1.3
+    x_m = nx + 4.4
+    mp = plane(ax, crop, x_m, yb, hm, k=0.75)
+    dxm, dym = dvec(hm, 0.75)
+    u, v = (mx - c0x) / 160.0, 1 - (my - c0y) / 160.0
+    ax.plot(x_m + dxm * u, yb - hm / 2 + dym * u + hm * v, "+", color="white", ms=9, mew=1.6, zorder=6)
+    ax.text((mp[0] + mp[2]) / 2, mp[1] - 1.0, "pupil mask;\ncentroid = pupil center", ha="center", va="top",
+            fontsize=8.5)
 
-    # legend and titles
-    ax.add_patch(Rectangle((15.0, 1.0), 1.6, 1.6, fc=INT8, ec="none"))
-    ax.text(17.1, 1.8, "INT8 in the released model: every convolution (per-channel weights, per-tensor activations)",
-            va="center", fontsize=8.5, color=INK)
-    ax.add_patch(Rectangle((84.0, 1.0), 1.6, 1.6, fc=FP32, ec="none"))
-    ax.text(86.1, 1.8, "FP32: proto upsampling, mask assembly", va="center", fontsize=8.5, color=INK)
-    ax.text(1.0, 51.0, "GazeSAM network", ha="left", va="top", fontsize=13, weight="bold", color=INK)
-    ax.text(1.0, 48.3, "FastSAM-s (YOLOv8s-seg architecture) · 11.8 M parameters · INT8 ONNX 12.3 MB",
-            ha="left", va="top", fontsize=8.8, color=MUTED)
-    ax.text(121.0, 51.0, "Prototypes, coefficients and mask: released INT8 model\nrun on a synthetic eye image",
-            ha="right", va="top", fontsize=8, color=MUTED, style="italic")
+    # ---------------- legend
+    lx, ly = 0.5, -24.0
+    items = [(CONV, "convolution (INT8)"), (CONV2, "C2f / SPPF block (INT8)"), (UP, "upsampling (FP32)"),
+             (DET, "detection outputs"), (MASKC, "mask assembly (FP32)")]
+    for j, (col, lab) in enumerate(items):
+        yy = ly - j * 2.1
+        ax.add_patch(Rectangle((lx, yy - 0.55), 1.3, 1.1, fc=col, ec=INK, lw=0.4))
+        ax.text(lx + 1.9, yy, lab, ha="left", va="center", fontsize=8.5)
+    yy = ly - len(items) * 2.1
+    ax.plot([lx, lx + 1.3], [yy, yy], color="#555555", lw=0.75)
+    ax.text(lx + 1.9, yy, "concatenation", ha="left", va="center", fontsize=8.5)
 
+    ax.set_xlim(-1.0, mp[2] + 1.5)
+    ax.set_ylim(yy - 3.0, 14.2)
+    w_units, h_units = mp[2] + 2.5, 14.2 - (yy - 3.0)
+    fig.set_size_inches(12.0, 12.0 * h_units / w_units)
     for ext in ("png", "pdf"):
         fig.savefig(os.path.join(OUT, f"gazesam_architecture.{ext}"), dpi=200, facecolor="white")
-    print("ok", mx, my)
+    print("ok", round(w_units, 1), round(h_units, 1))
 
 
 if __name__ == "__main__":
