@@ -35,6 +35,48 @@ final class MeasurementViewModel: ObservableObject {
     @Published private(set) var exportedFiles: [ExportedFile] = []
     @Published var exportErrorMessage: String?
 
+    /// Drive the Aria glasses from this app, relayed by the Mac over USB.
+    /// When on, a recording will not start unless the Mac confirms the Aria
+    /// capture started — a phone session with no matching eye data is dead
+    /// weight in the dataset, so it is better to fail loudly at the start.
+    @Published var ariaLinkEnabled = false {
+        didSet {
+            guard ariaLinkEnabled != oldValue else { return }
+            ariaLinkEnabled ? phoneLink.start() : phoneLink.stop()
+        }
+    }
+    /// Set while waiting on the Mac, so the UI can disable the start button.
+    @Published private(set) var isAwaitingAria = false
+    /// Surfaced to the operator when the relay refuses or times out.
+    @Published var ariaLinkMessage: String?
+
+    let phoneLink = PhoneLinkServer()
+
+    /// Speaks the guidance the participant cannot read while fixating.
+    let spokenGuidance = SpokenGuidance()
+
+    /// Mirrored here rather than bound through `spokenGuidance` directly: a
+    /// nested ObservableObject does not republish through its parent, so a
+    /// Toggle bound straight to it would not refresh the view.
+    @Published var speechEnabled = true {
+        didSet { spokenGuidance.isEnabled = speechEnabled }
+    }
+
+    /// Draw the eyes on the virtual head. On by default: they carry the roll
+    /// and pitch cues the bare ellipsoid reads poorly, and they show the
+    /// eye-in-head angle the session is sampling. Off for anyone who finds the
+    /// moving pupils distracting next to the fixation dot.
+    @Published var showsEyes = UserDefaults.standard
+        .object(forKey: "virtualHead.showsEyes") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(showsEyes, forKey: "virtualHead.showsEyes")
+        }
+    }
+
+    /// ID of the recording the Mac is currently mirroring, so the stop command
+    /// names the same session the start command opened.
+    private var activeAriaSessionID: UUID?
+
     // MARK: Device capabilities (fixed at launch)
     let isFaceTrackingSupported = ARFaceTrackingManager.isFaceTrackingSupported
     let isRunningOnSimulator: Bool = {
@@ -103,6 +145,10 @@ final class MeasurementViewModel: ObservableObject {
             guard let self else { return }
             self.snapshot = snap
             self.fireTargetHapticIfNeeded(snap)
+            // Corrective cues have to be heard, not read: they arrive while the
+            // head is moving and the eyes are holding the dot.
+            self.spokenGuidance.update(instruction: snap.guidance?.instruction,
+                                       feedback: snap.guidance?.feedbackMessage)
         }
         pipeline.onNeutralResult = { [weak self] result in
             switch result {
@@ -117,6 +163,10 @@ final class MeasurementViewModel: ObservableObject {
             self.lastSession = session
             self.exportedFiles = []
             self.appPhase = .results
+            // Hand the head poses to the Mac so they land beside the eye video
+            // for the offline gaze-field scripts. They only exist once
+            // recording has finished.
+            self.uploadSamplesToMac(session)
         }
         pipeline.onPhaseChange = { [weak self] _ in
             self?.haptics.impactOccurred()
@@ -161,6 +211,16 @@ final class MeasurementViewModel: ObservableObject {
         appPhase = .instructions
     }
 
+    /// Opens the plain CalibMe marker mode. It needs neither face tracking nor
+    /// the camera, so unlike `beginMeasurement` it starts no session.
+    func openCalibMeMarker() {
+        appPhase = .calibMeMarker
+    }
+
+    func closeCalibMeMarker() {
+        appPhase = .instructions
+    }
+
     func beginMeasurement() {
         guard isFaceTrackingSupported, cameraPermission == .granted else { return }
         appPhase = .measurement
@@ -169,6 +229,7 @@ final class MeasurementViewModel: ObservableObject {
     }
 
     func stopSession() {
+        spokenGuidance.endSession()
         manager.stop()
         motionMonitor.stop()
         previewRenderer?.clear()
@@ -210,7 +271,43 @@ final class MeasurementViewModel: ObservableObject {
 
     func startRecording() {
         let mode = recordingMode
-        sessionQueue.async { [pipeline] in pipeline.startRecording(mode: mode) }
+        guard ariaLinkEnabled else {
+            spokenGuidance.beginSession()
+            sessionQueue.async { [pipeline] in pipeline.startRecording(mode: mode) }
+            return
+        }
+        guard !isAwaitingAria else { return }
+        // The pipeline silently ignores startRecording outside .neutralReady.
+        // Check here too, or a rejected start would still leave the glasses
+        // recording with no phone counterpart.
+        guard snapshot.stage == .neutralReady else { return }
+
+        // The session ID has to exist before the command goes out, so both
+        // recordings can name each other.
+        let sessionID = UUID()
+        spokenGuidance.beginSession()
+        isAwaitingAria = true
+        ariaLinkMessage = nil
+        Task {
+            defer { self.isAwaitingAria = false }
+            do {
+                let ariaSession = try await self.phoneLink.startSession(
+                    id: sessionID.uuidString, mode: mode.rawValue)
+                let pairing = AriaPairing(
+                    sessionID: sessionID,
+                    ariaSession: ariaSession.isEmpty ? nil : ariaSession,
+                    clockOffsetSeconds: self.phoneLink.clock?.offsetSeconds,
+                    clockRTTSeconds: self.phoneLink.clock?.roundTripSeconds)
+                self.activeAriaSessionID = sessionID
+                self.sessionQueue.async { [pipeline] in
+                    pipeline.startRecording(mode: mode, pairing: pairing)
+                }
+            } catch {
+                // Deliberately do not fall back to a phone-only recording.
+                self.ariaLinkMessage = "Aria did not start — nothing was recorded. "
+                    + error.localizedDescription
+            }
+        }
     }
 
     func pauseRecording() {
@@ -222,13 +319,72 @@ final class MeasurementViewModel: ObservableObject {
     }
 
     func stopRecording() {
+        // Stop the phone recording regardless: the samples are already
+        // captured, and a relay problem must never cost us them.
+        spokenGuidance.endSession()
         sessionQueue.async { [pipeline] in pipeline.stopRecording() }
+        guard ariaLinkEnabled, let sessionID = activeAriaSessionID else { return }
+        activeAriaSessionID = nil
+        Task {
+            do {
+                try await self.phoneLink.stopSession(id: sessionID.uuidString)
+            } catch {
+                self.ariaLinkMessage = "Aria may still be recording — check the Mac. "
+                    + error.localizedDescription
+            }
+        }
+    }
+
+    /// Sends the finished recording's head poses to the Mac, which writes them
+    /// into the capture directory next to the eye video. That removes the
+    /// manual export/AirDrop step before the offline gaze-field scripts run.
+    ///
+    /// Raw transforms rather than computed angles: the labelling geometry then
+    /// lives only in `gaze_labels.py`. A Swift copy would be a second
+    /// implementation of parallax and vergence, free to drift from the one the
+    /// offline pipeline uses.
+    private func uploadSamplesToMac(_ session: RecordedSession) {
+        guard ariaLinkEnabled, phoneLink.state.isConnected else { return }
+        // Accepted only: rejected samples failed validation, and feeding them to
+        // the field would put poses the protocol already distrusted into the map.
+        let rows = session.acceptedSamples.compactMap { sample -> SampleUpload? in
+            guard let transform = sample.cameraFromFaceTransform else { return nil }
+            return SampleUpload(timestampUnix: sample.timestampUnix,
+                                cameraFromFaceTransform: transform,
+                                headReferenceDistanceMeters: sample.headReferenceDistanceMeters,
+                                protocolPhase: sample.protocolPhase)
+        }
+        guard !rows.isEmpty else { return }
+
+        let metadata = SampleUploadMetadata(
+            dotCameraFrameXMeters: session.metadata.dotCameraFrameXMeters,
+            dotCameraFrameYMeters: session.metadata.dotCameraFrameYMeters,
+            dotCameraFrameZMeters: session.metadata.dotCameraFrameZMeters,
+            ariaClockOffsetSeconds: session.metadata.ariaClockOffsetSeconds)
+
+        Task {
+            do {
+                try await self.phoneLink.uploadSamples(rows, metadata: metadata)
+            } catch {
+                // Not fatal: the recording is saved either way, only the
+                // on-phone preview is lost.
+                self.ariaLinkMessage = "Could not send head poses to the Mac; "
+                    + "export the session manually. " + error.localizedDescription
+            }
+        }
     }
 
     func restartSession() {
         lastSession = nil
         exportedFiles = []
         appPhase = .measurement
+        ariaLinkMessage = nil
+        // Discarding the phone recording must also close out the Aria capture,
+        // or the glasses keep recording into an orphaned directory.
+        if let sessionID = activeAriaSessionID {
+            activeAriaSessionID = nil
+            Task { try? await self.phoneLink.stopSession(id: sessionID.uuidString) }
+        }
         sessionQueue.async { [pipeline] in pipeline.restartSession() }
     }
 

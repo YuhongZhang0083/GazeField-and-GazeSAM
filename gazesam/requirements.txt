@@ -1,0 +1,8 @@
+# Training and quantization (scripts/): Ultralytics 8.0.120 was used.
+ultralytics==8.0.120
+onnxruntime          # or onnxruntime-gpu for the GPU benchmark
+onnx
+opencv-python
+numpy
+tqdm
+Pillow

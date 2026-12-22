@@ -1,0 +1,29 @@
+# Recordings and study data: never commit
+captures/
+data/
+recordings/
+calibration_results/
+calibration_samples/
+gaze_records/
+debug_logs/
+*.vrs
+*.mp4
+*.avi
+*.mov
+
+# Checkpoints (SAM 2 via models/download.sh; FastSAM/YOLO training runs)
+models/*.pt
+*.pth
+*.ckpt
+*.pt
+runs/
+# SAM 2 checkout, installed with `pip install -e third_party/sam2`
+third_party/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# OS
+.DS_Store

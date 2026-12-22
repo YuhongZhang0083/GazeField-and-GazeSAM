@@ -141,6 +141,12 @@ struct ExplorationGuidanceState: Equatable {
     /// True on the single frame a required cell filled up — drives one haptic
     /// tick, so progress is felt without looking away from the dot.
     var completedCellThisFrame: Bool
+    /// No required cell has completed for `coveragePlateauSeconds`. A hint to
+    /// the operator, never a completion condition: it says further movement is
+    /// not adding cells, so stopping now keeps good data instead of grinding on.
+    /// Exists so a mis-set field is a visible annoyance rather than a session
+    /// that cannot finish — which is exactly how the old geometry bug presented.
+    var hasPlateaued: Bool = false
 }
 
 /// Everything the UI and the sample labeler need for the current frame.

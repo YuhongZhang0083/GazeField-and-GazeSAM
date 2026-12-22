@@ -221,37 +221,55 @@ struct MeasurementConfig: Codable, Equatable {
     // MARK: - Free exploration / coverage
 
     /// Extent of the (yaw, pitch) field the participant must cover, as a
-    /// half-range in degrees. **Square**: vertical extent matches horizontal, so
-    /// the field covers as much of the upper and lower FOV as it does left and
-    /// right.
+    /// half-range in degrees. **Not square**: the reachable field is far wider
+    /// than it is tall, so a square one demands pitch nobody delivers.
     ///
-    /// ±32° pushes to the practical ceiling. The binding limits are the eye
-    /// (comfortable rotation ~±30°, mechanical ~±45°) and ARKit face tracking,
-    /// which starts losing the face somewhere past ~±35° of yaw. Going wider
-    /// would add cells nobody can reach with the dot still fixated.
-    var coverageYawAmplitudeDegrees: Double = 32.0
-    var coveragePitchAmplitudeDegrees: Double = 32.0
+    /// Yaw is bounded by ARKit face tracking, which starts losing the face past
+    /// ~±35°, and the chin-rest reference dataset reached ±33.3°.
+    ///
+    /// Pitch was originally set to ±21° from that same reference. That was
+    /// wrong: ±21.2° was the reference rig's *screen* limit, not a limit of the
+    /// neck, and a real session hit the ceiling — head pitch reached +20.9°
+    /// against the +21° bound, with p99 at 20.1°, while yaw used only ±26° of
+    /// its ±33° allowance. Participants were being clipped in pitch and had
+    /// room to spare in yaw.
+    ///
+    /// ±28° restores the headroom. It keeps the half-cell diagonal at 2.55°,
+    /// still inside the heatmap kernel's 3° `sigma-min`, so the interpolation
+    /// guarantee is unaffected.
+    var coverageYawAmplitudeDegrees: Double = 33.0
+    var coveragePitchAmplitudeDegrees: Double = 28.0
 
-    /// Largest combined rotation, √(yaw² + pitch²), a cell may sit at and still
-    /// be required. This is a **physiological** limit, not a shape preference:
-    /// the reachable region of the (yaw, pitch) plane is a disc, because what
-    /// bounds it is total eye-in-head rotation.
+    /// Required region, as a radius in **normalized** field coordinates where
+    /// each axis is divided by its own amplitude. 1.0 is the ellipse inscribed
+    /// in the field box; smaller values inset it.
     ///
-    /// It matters once the field is wide. At ±32° the box corners demand 42.6°
-    /// of combined rotation — past the eye's mechanical range while holding
-    /// fixation — so requiring them would stall every session. At 34° the
-    /// required region still **strictly contains** the previous ±25° square
-    /// field (whose farthest cell centre was 32.6°) while reaching 30.1° along
-    /// each axis instead of 23.1°.
+    /// ## Why normalized, and not a radius in degrees
     ///
-    /// Set very large (e.g. 1000) to require the full rectangle.
-    var coverageMaxCombinedDegrees: Double = 34.0
+    /// This replaces an earlier cap on √(yaw² + pitch²) in raw degrees, which
+    /// silently assumed the two axes were commensurate. They are not — the eye
+    /// reaches ~50% further in yaw than in pitch — and that assumption made the
+    /// protocol **unable to terminate**:
+    ///
+    /// - a ±32° square field with a 34° cap required 249 cells, needing 224 for
+    ///   the 0.90 completion fraction;
+    /// - but 66 of those 249 (27%) sat beyond |pitch| = 21.2°, past anything the
+    ///   reference dataset ever reached;
+    /// - so the ceiling was 183 of 249 = 73%, short of the 90% threshold no
+    ///   matter how long anyone moved.
+    ///
+    /// Dividing by each axis's own amplitude first makes the required region an
+    /// ellipse aligned with the real reachable field: 225 cells required, 202
+    /// needed. Corner cells outside it stay optional but are still recorded —
+    /// data beyond the required region is never discarded.
+    var coverageRequiredRadiusFraction: Double = 1.0
 
-    /// Grid resolution: 17 × 17 over the ±32° field gives 289 cells of 3.76°
-    /// each — 249 of them required, once the 34° reachability cap is applied — so
-    /// the largest possible unmeasured hole, half a cell diagonal, is 2.66°,
-    /// inside the heatmap kernel's `--sigma-min 3`. 17 is the smallest odd count
-    /// that holds the cell size (and hence that guarantee) at the wider extent.
+    /// Grid resolution: 17 × 17 over the ±33° × ±28° field gives 289 cells of
+    /// 3.88° × 3.29°, 225 of them required once the elliptical region is
+    /// applied. The largest possible unmeasured hole, half a cell diagonal, is
+    /// 2.55° — inside the heatmap kernel's `--sigma-min 3`, which is the
+    /// guarantee that matters: the adaptive convolution interpolates between
+    /// measured points rather than extrapolating across a gap it cannot see.
     ///
     /// Odd counts on purpose: an even grid puts a cell *boundary* at neutral, so
     /// the resting pose straddles two cells and the current-cell marker flickers
@@ -267,19 +285,25 @@ struct MeasurementConfig: Codable, Equatable {
     /// Usable samples a cell needs before it counts as covered. At 60 Hz this
     /// is a ~0.13 s dwell requirement, which stops a fast swing through a cell
     /// from claiming it on one or two frames. Kept low because the grid is dense:
-    /// 249 cells × 8 samples ≈ 33 s of pure dwell, with travel between cells
+    /// 225 cells × 8 samples ≈ 30 s of pure dwell, with travel between cells
     /// dominating the real duration.
     var coverageSamplesPerCell: Int = 8
 
-    /// Fraction of required cells that must be covered to finish. Not 1.0: with
-    /// the corners required, the most extreme cells demand the largest combined
-    /// rotation and are hard for some people even after the reachability cap;
-    /// demanding every one would stall the session indefinitely. At 249 required
-    /// cells this allows 24 misses — enough to absorb an entire 17-cell edge row,
-    /// which is the realistic failure mode (downward pitch needs the eye to roll
-    /// up, its most limited direction). Stopping early is always safe because
-    /// per-sample coverage is exported.
+    /// Fraction of required cells that must be covered to finish. Not 1.0: the
+    /// cells on the ellipse boundary sit at the reference field's extremes and
+    /// are hard for some people. At 225 required cells this allows 23 misses.
+    /// Stopping early is always safe because per-sample coverage is exported.
     var coverageCompletionFraction: Double = 0.90
+
+    /// How long the coverage may go without a newly completed **required** cell
+    /// before the session is declared plateaued.
+    ///
+    /// This is a backstop, not a completion rule: it never ends the recording,
+    /// it only tells the operator that further movement is not adding cells, so
+    /// they can Stop with good data instead of grinding on. Its purpose is to
+    /// make a mis-set field a visible annoyance rather than an unfinishable
+    /// session, which is exactly how the previous geometry bug presented.
+    var coveragePlateauSeconds: Double = 25.0
 
     /// How long the opening caption stays up after exploration starts, before
     /// the coverage grid is left to carry the state.

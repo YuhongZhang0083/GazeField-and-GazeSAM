@@ -35,6 +35,8 @@ struct InstructionsView: View {
                     }
 
                     protocolSection
+                    setupOptionsSection
+                    calibMeSection
                 }
                 .padding(.horizontal, 24)
             }
@@ -87,16 +89,97 @@ struct InstructionsView: View {
         }
     }
 
+    /// Setup options: speech, the head-model eyes, and the Aria relay.
+    ///
+    /// All live on the setup screen because each has to be settled before a run
+    /// starts — discovering the relay is down, or that a display choice is
+    /// wrong, at the fixation dot wastes a participant.
+    private var setupOptionsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Divider().padding(.vertical, 4)
+
+            Toggle(isOn: $viewModel.speechEnabled) {
+                Text("Speak corrections aloud").font(.headline)
+            }
+            Text("Cues like \"move closer\" appear while you are holding the dot "
+                 + "with your eyes, so they cannot be read. They are spoken instead.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+
+            if viewModel.speechEnabled {
+                VoicePickerView(speech: viewModel.spokenGuidance)
+                    .padding(.bottom, 4)
+            }
+
+            Toggle(isOn: $viewModel.showsEyes) {
+                Text("Show eyes on the head model").font(.headline)
+            }
+            Text("The eyes make small tilts of the head far easier to read, and "
+                 + "they follow the dot, so they show the eye angle the session "
+                 + "is measuring. Turn them off if the moving pupils distract "
+                 + "from the fixation dot.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .padding(.bottom, 4)
+
+            Toggle(isOn: $viewModel.ariaLinkEnabled) {
+                Text("Record Aria glasses too").font(.headline)
+            }
+
+            if viewModel.ariaLinkEnabled {
+                AriaLinkStatusView(link: viewModel.phoneLink)
+                Text("Connect the iPhone to the Mac with the USB-C cable and run "
+                     + "`aria_dual_stream.py --phone-link`. Start and Stop here will "
+                     + "then drive the glasses, and recording will refuse to begin "
+                     + "unless the glasses are confirmed rolling.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .padding(.bottom, 8)
+            }
+        }
+    }
+
+    /// Entry to the plain CalibMe marker mode.
+    ///
+    /// A separate screen rather than a third recording protocol: it shows an
+    /// ArUco marker instead of the red dot and records no head pose, so none of
+    /// the instructions above apply to it. It sits below the Aria toggle
+    /// because it uses the same relay.
+    private var calibMeSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Divider().padding(.vertical, 4)
+
+            Text("CalibMe marker mode")
+                .font(.headline)
+
+            Text("Shows one ArUco marker (DICT_4X4_250 #128) on a white screen, "
+                 + "to replicate the CalibMe collection step. You start and stop "
+                 + "it yourself; there is no guidance and no head-pose recording. "
+                 + "The calibration labels come from the marker in the Aria RGB "
+                 + "video, so turn on \"Record Aria glasses too\" above first.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+
+            Button {
+                viewModel.openCalibMeMarker()
+            } label: {
+                Label("Open CalibMe Marker Mode", systemImage: "qrcode")
+            }
+            .buttonStyle(.bordered)
+            .padding(.bottom, 8)
+        }
+    }
+
     private var protocolSteps: [String] {
         switch viewModel.recordingMode {
         case .freeExploration:
             return [
                 "Look at the red dot and keep looking at it. Your eyes never leave it — only your head moves.",
                 "Slowly circle your nose around the dot, as if drawing rings on the wall behind the phone. Make each circle a little wider than the last.",
-                "A small grid appears around the red dot showing the field of head directions. Squares fill in green as you visit them, and you feel a small tap each time one completes.",
-                "The grid is small enough to read without looking away from the dot — keep your eyes on the dot and take it in with the same look.",
-                "Keep moving until the grid is full. There is nothing to aim at or match — just cover every square.",
-                "Go slowly. Fast movements are not counted, so rushing makes the grid fill more slowly, not faster.",
+                "A small map appears around the red dot showing the field of head directions. It glows green where you have been, and you feel a small tap as each new patch is covered.",
+                "The map is small enough to read without looking away from the dot — keep your eyes on the dot and take it in with the same look.",
+                "Keep moving until the map is filled in. There is nothing to aim at or match — just cover the whole area. Any correction you need is spoken aloud, so you never have to read anything.",
+                "Go slowly. Fast movements are not counted, so rushing fills the map more slowly, not faster.",
                 "There is no time limit and no fixed sequence. Any order is fine."
             ]
         case .eightSpoke:

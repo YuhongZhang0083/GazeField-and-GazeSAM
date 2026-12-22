@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import simd
 
 /// Where the face *should* sit, in the user's frame, expressed as an offset
 /// from the TrueDepth camera's optical axis.
@@ -74,6 +75,12 @@ struct ScreenGeometry: Equatable {
 
     private static let inchesPerMeter = 39.3700787
 
+    /// How far the eye sits above the ARKit face anchor, which reports the
+    /// centre of the head. Kept equal to `EyeInHeadGeometry.eyeUpMeters` so the
+    /// position the participant is guided to and the gaze angle computed from
+    /// it cannot disagree.
+    static let eyeAboveAnchorMeters = Double(EyeInHeadGeometry.eyeUpMeters)
+
     var pointsPerMeter: Double {
         Self.pointsPerInch(scale: scale) * Self.inchesPerMeter
     }
@@ -82,14 +89,44 @@ struct ScreenGeometry: Equatable {
     /// off-centre offset.
     var cameraCenterXPoints: Double { widthPoints / 2 + cameraCenterXOffsetPoints }
 
-    /// Offset from the camera axis at which a face is on the dot's normal axis,
-    /// i.e. looking straight ahead at the dot.
+    /// Offset from the camera axis at which the **eye** is on the dot's normal
+    /// axis, i.e. looking straight ahead at the dot.
     ///
     /// The dot is below the camera, so the expected vertical offset is
     /// **negative** (the face sits lower than the camera axis). Horizontally the
     /// dot is centred but the camera is not, so the expected offset is the
     /// negative of the camera's own off-centre offset.
+    ///
+    /// ## Why the eye and not the face anchor
+    ///
+    /// This targets where the *eye* must sit, which is `eyeAboveAnchorMeters`
+    /// lower for the anchor ARKit actually reports. An earlier version aligned
+    /// the anchor itself, which sounds equivalent and is not: the eye then ends
+    /// up 3 cm above the dot's normal, so a participant told they are correctly
+    /// positioned is in fact gazing **4.9° downward** at 35 cm.
+    ///
+    /// That is not a cosmetic error. Neutral is the origin of the gaze field, so
+    /// the whole field inherited the offset — it is part of why the measured
+    /// gaze pitch in a real session ran from −39.8° to +17.9° instead of
+    /// straddling zero.
     var expectedFaceOffset: ExpectedFaceOffset {
+        let dot = dotOffsetFromCamera
+        guard dot != .zero else { return .zero }
+        return ExpectedFaceOffset(
+            userRightMeters: dot.userRightMeters,
+            userUpMeters: dot.userUpMeters - Self.eyeAboveAnchorMeters)
+    }
+
+    /// Where the dot itself sits relative to the camera axis, in the user's
+    /// frame. **Not** where the head should go — see `expectedFaceOffset`.
+    ///
+    /// These are separate on purpose. An earlier version had the exported dot
+    /// position derived from the head target, so moving the head target to
+    /// account for eye height would have silently moved the recorded dot with
+    /// it, corrupting every ground-truth label computed from it. The dot is a
+    /// physical fact about the screen; the head target is a choice about where
+    /// to stand.
+    var dotOffsetFromCamera: ExpectedFaceOffset {
         guard scale > 0, widthPoints > 0, pointsPerMeter > 0,
               dotCenterGlobal.x.isFinite, dotCenterGlobal.y.isFinite else {
             return .zero
@@ -102,5 +139,26 @@ struct ScreenGeometry: Equatable {
         let downPoints = Double(dotCenterGlobal.y) - cameraCenterYPoints
         return ExpectedFaceOffset(userRightMeters: rightPoints / pointsPerMeter,
                                   userUpMeters: -downPoints / pointsPerMeter)
+    }
+
+    /// The fixation dot's position in the **camera-space frame** that
+    /// `cameraFromFace` translations live in, in metres.
+    ///
+    /// Exported with every session so the offline gaze labeler can compute the
+    /// eye→dot direction without re-deriving ARKit's axis conventions. The
+    /// mapping is the inverse of the one `FaceAlignmentEvaluator` already uses
+    /// and that was validated on device:
+    ///
+    ///     userRight = +translation.y   →   camera y = userRight
+    ///     userUp    = −translation.x   →   camera x = −userUp
+    ///
+    /// z is 0: the dot lies in the screen plane, which is flush with the front
+    /// camera to within a millimetre or two.
+    func dotInCameraFrame(convention: AlignmentConvention = .default) -> SIMD3<Double> {
+        // The dot, not the head target: this feeds the ground-truth labels.
+        let offset = dotOffsetFromCamera
+        return SIMD3(x: offset.userUpMeters / convention.userUpFromCameraX,
+                     y: offset.userRightMeters / convention.userRightFromCameraY,
+                     z: 0)
     }
 }

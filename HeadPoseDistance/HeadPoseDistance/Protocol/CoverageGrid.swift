@@ -17,12 +17,18 @@ import Foundation
 /// `samplesPerCell` usable samples before the session can finish. The
 /// participant moves freely; the grid says what is still missing.
 ///
-/// The field is a square box, and every cell inside it is required except those
-/// whose centre demands more than `maxCombinedDegrees` of combined rotation. That
-/// cap is physiological, not aesthetic: what bounds the reachable region is total
-/// eye-in-head rotation, so the reachable region is a disc. At a ±32° field the
-/// box corners demand 42.6°, past the eye's range while fixation is held, and
-/// requiring them would stall every session.
+/// The field is a box, and every cell inside it is required except those whose
+/// centre falls outside the ellipse of `requiredRadiusFraction` in **normalized**
+/// coordinates — each axis divided by its own amplitude before the radius is
+/// taken.
+///
+/// Normalizing first is the whole point. An earlier version capped
+/// √(yaw² + pitch²) in raw degrees, which treats the two axes as
+/// interchangeable. They are not: the reachable field is roughly ±33° in yaw but
+/// only ±21° in pitch, so a radial cap in degrees required a band of cells at
+/// high pitch that nobody can reach, and the session could never hit its
+/// completion fraction. Dividing by each amplitude first makes the required
+/// region match the shape of the field it is describing.
 ///
 /// Note that *acceptance* and *requirement* are deliberately separate. Which
 /// poses are accepted is a per-axis bound (below); which cells must be filled is
@@ -43,10 +49,9 @@ struct CoverageGrid: Equatable {
     /// into the edge cell), as a fraction of amplitude. Without some slack a
     /// participant who overshoots slightly would get no credit at all.
     let acceptanceMargin: Double
-    /// Largest combined rotation √(yaw² + pitch²) a cell may sit at and still be
-    /// required — a physiological limit, since what bounds the reachable region
-    /// of the plane is total eye-in-head rotation, making that region a disc.
-    let maxCombinedDegrees: Double
+    /// Radius, in normalized field coordinates, inside which a cell is required.
+    /// 1.0 is the ellipse inscribed in the field box.
+    let requiredRadiusFraction: Double
 
     private(set) var counts: [Int]
 
@@ -56,14 +61,14 @@ struct CoverageGrid: Equatable {
          pitchAmplitudeDegrees: Double,
          samplesPerCell: Int,
          acceptanceMargin: Double = 0.15,
-         maxCombinedDegrees: Double = .greatestFiniteMagnitude) {
+         requiredRadiusFraction: Double = .greatestFiniteMagnitude) {
         self.columns = max(1, columns)
         self.rows = max(1, rows)
         self.yawAmplitudeDegrees = max(1e-6, yawAmplitudeDegrees)
         self.pitchAmplitudeDegrees = max(1e-6, pitchAmplitudeDegrees)
         self.samplesPerCell = max(1, samplesPerCell)
         self.acceptanceMargin = max(0, acceptanceMargin)
-        self.maxCombinedDegrees = max(0, maxCombinedDegrees)
+        self.requiredRadiusFraction = max(0, requiredRadiusFraction)
         self.counts = [Int](repeating: 0, count: self.columns * self.rows)
     }
 
@@ -73,7 +78,7 @@ struct CoverageGrid: Equatable {
                   yawAmplitudeDegrees: config.coverageYawAmplitudeDegrees,
                   pitchAmplitudeDegrees: config.coveragePitchAmplitudeDegrees,
                   samplesPerCell: config.coverageSamplesPerCell,
-                  maxCombinedDegrees: config.coverageMaxCombinedDegrees)
+                  requiredRadiusFraction: config.coverageRequiredRadiusFraction)
     }
 
     // MARK: - Geometry
@@ -88,7 +93,9 @@ struct CoverageGrid: Equatable {
         return (u, v)
     }
 
-    /// Combined rotation a cell's centre sits at, in degrees.
+    /// Combined rotation a cell's centre sits at, in degrees. Reported for
+    /// diagnostics; requirement uses the normalized radius below, because the
+    /// two axes do not have the same reach.
     func cellCombinedDegrees(column: Int, row: Int) -> Double {
         let c = cellCenter(column: column, row: row)
         let yaw = c.u * yawAmplitudeDegrees
@@ -96,11 +103,19 @@ struct CoverageGrid: Equatable {
         return (yaw * yaw + pitch * pitch).squareRoot()
     }
 
-    /// Whether a cell must be covered: yes unless its centre demands more
-    /// combined rotation than `maxCombinedDegrees`. Cells beyond the cap are
-    /// still counted if visited — extra data is never discarded.
+    /// Radius of a cell's centre in normalized field coordinates, where each
+    /// axis is measured as a fraction of its own amplitude. 1.0 is the ellipse
+    /// inscribed in the field box; the box corners sit at √2.
+    func cellNormalizedRadius(column: Int, row: Int) -> Double {
+        let c = cellCenter(column: column, row: row)
+        return (c.u * c.u + c.v * c.v).squareRoot()
+    }
+
+    /// Whether a cell must be covered: yes unless its centre falls outside the
+    /// required ellipse. Cells beyond it are still counted if visited — extra
+    /// data is never discarded.
     func isRequired(column: Int, row: Int) -> Bool {
-        cellCombinedDegrees(column: column, row: row) <= maxCombinedDegrees
+        cellNormalizedRadius(column: column, row: row) <= requiredRadiusFraction
     }
 
     /// Cell a pose falls in, or nil when it is outside the accepted field.

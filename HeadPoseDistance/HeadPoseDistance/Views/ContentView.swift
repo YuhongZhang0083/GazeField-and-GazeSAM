@@ -22,6 +22,8 @@ struct ContentView: View {
                     // Should not happen; recover gracefully.
                     DeviceCheckView()
                 }
+            case .calibMeMarker:
+                CalibMeMarkerView()
             }
         }
     }

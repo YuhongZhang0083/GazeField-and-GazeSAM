@@ -1,5 +1,6 @@
 import XCTest
 import simd
+import SceneKit
 @testable import HeadPoseDistance
 
 /// Pins the mirror-convention mapping from user-facing yaw/pitch/roll onto
@@ -77,10 +78,82 @@ final class VirtualHeadOrientationTests: XCTestCase {
 
     /// The head node must exist and carry a nose (forward indicator) — the
     /// visualization is generic geometry, not ARKit face geometry.
-    func testHeadNodeIsGenericWithForwardIndicator() {
+    func testHeadNodeIsGenericWithForwardIndicator() throws {
         let head = VirtualHeadView.makeHeadNode()
         XCTAssertEqual(head.name, "head")
         XCTAssertNotNil(head.childNode(withName: "nose", recursively: false))
         XCTAssertGreaterThanOrEqual(head.childNodes.count, 3)
+
+        // Eyes: two of them, symmetric about the midline, in front of the
+        // skull centre and above the nose.
+        let eyes = head.childNode(withName: "eyes", recursively: false)
+        let sockets = try XCTUnwrap(eyes).childNodes
+        XCTAssertEqual(sockets.count, 2)
+
+        let xs = sockets.map { $0.position.x }.sorted()
+        XCTAssertEqual(xs[0], -xs[1], accuracy: 1e-6, "eyes must be symmetric")
+        XCTAssertGreaterThan(abs(xs[0]), 0.05, "eyes must sit off the midline, "
+                             + "or they give no roll cue")
+        for socket in sockets {
+            XCTAssertGreaterThan(socket.position.z, 0,
+                                 "eyes belong on the forward (+Z) face")
+            XCTAssertGreaterThan(socket.position.y, -0.02,
+                                 "eyes belong above the nose")
+        }
+    }
+
+    /// The eyes must be rigid in the head. Pointing them anywhere would be
+    /// displaying a gaze direction, and nothing in this app measures one — the
+    /// participant would have no way to know the arrow was invented.
+    func testEyesArePinnedForwardAndNeverPointElsewhere() throws {
+        let eyes = VirtualHeadView.makeEyesNode()
+        for socket in eyes.childNodes {
+            XCTAssertEqual(socket.eulerAngles.x, 0, accuracy: 1e-6)
+            XCTAssertEqual(socket.eulerAngles.y, 0, accuracy: 1e-6)
+            XCTAssertEqual(socket.eulerAngles.z, 0, accuracy: 1e-6)
+
+            // The iris sits on the forward pole of its own eyeball.
+            let iris = socket.childNodes.min { a, b in
+                (a.geometry as? SCNSphere)?.radius ?? 0
+                    < (b.geometry as? SCNSphere)?.radius ?? 0
+            }
+            let position = try XCTUnwrap(iris).position
+            XCTAssertGreaterThan(position.z, 0)
+            XCTAssertEqual(position.x, 0, accuracy: 1e-6)
+            XCTAssertEqual(position.y, 0, accuracy: 1e-6)
+        }
+    }
+
+    /// Hiding the eyes must not disturb anything else about the head. It is a
+    /// display preference that can be flipped mid-session, so it cannot be
+    /// implemented by rebuilding the model and losing its pose.
+    func testHidingTheEyesLeavesTheRestOfTheHeadAlone() throws {
+        let head = VirtualHeadView.makeHeadNode()
+        head.eulerAngles = SCNVector3(0.2, 0.3, 0.1)
+        let childCount = head.childNodes.count
+
+        VirtualHeadView.setEyesVisible(head, false)
+        let eyes = try XCTUnwrap(head.childNode(withName: "eyes", recursively: false))
+        XCTAssertTrue(eyes.isHidden)
+        XCTAssertEqual(head.childNodes.count, childCount,
+                       "the node must be hidden, not removed")
+        XCTAssertEqual(head.eulerAngles.y, 0.3, accuracy: 1e-6,
+                       "toggling must not disturb the head pose")
+        XCTAssertNotNil(head.childNode(withName: "nose", recursively: false))
+
+        VirtualHeadView.setEyesVisible(head, true)
+        XCTAssertFalse(eyes.isHidden)
+    }
+
+    /// Small enough not to compete with the fixation dot a couple of degrees
+    /// away. An oversized eye reads as a cartoon character and pulls the gaze.
+    func testEyesAreAnatomicalRatherThanCartoonSized() throws {
+        let eyes = VirtualHeadView.makeEyesNode()
+        let socket = try XCTUnwrap(eyes.childNodes.first)
+        let radii = socket.childNodes.compactMap { ($0.geometry as? SCNSphere)?.radius }
+        let eyeball = try XCTUnwrap(radii.max())
+        // The skull is radius 0.5 before scaling.
+        XCTAssertLessThan(eyeball, 0.5 * 0.25, "an eye this large reads as a toy")
+        XCTAssertGreaterThan(eyeball, 0.5 * 0.10, "and this small reads as a speck")
     }
 }

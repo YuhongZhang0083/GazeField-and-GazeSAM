@@ -1,5 +1,6 @@
 import XCTest
 import simd
+import simd
 @testable import HeadPoseDistance
 
 /// Validation for the dot-vs-camera offset fix.
@@ -47,11 +48,72 @@ final class ScreenGeometryTests: XCTestCase {
     /// camera axis — a negative "up" offset. A positive value here would push
     /// the participant the wrong way and make the bug worse.
     func testExpectedOffsetPutsTheFaceBelowTheCameraAxis() {
-        let offset = reportedGeometry().expectedFaceOffset
-        XCTAssertLessThan(offset.userUpMeters, 0)
+        let geometry = reportedGeometry()
+        let dot = geometry.dotOffsetFromCamera
+        let target = geometry.expectedFaceOffset
+
+        XCTAssertLessThan(dot.userUpMeters, 0)
         // ~230 pt at ~6035 pt/m ≈ 3.8 cm. Bracketed generously because the
         // camera position is approximate.
-        XCTAssertEqual(offset.userUpMeters, -0.038, accuracy: 0.008)
+        XCTAssertEqual(dot.userUpMeters, -0.038, accuracy: 0.008)
+
+        // The head target sits one eye-height lower still, because it is the
+        // EYE that has to land on the dot's normal and the anchor ARKit reports
+        // is the centre of the head.
+        XCTAssertEqual(target.userUpMeters,
+                       dot.userUpMeters - ScreenGeometry.eyeAboveAnchorMeters,
+                       accuracy: 1e-9)
+        XCTAssertLessThan(target.userUpMeters, dot.userUpMeters)
+    }
+
+    /// REGRESSION. `dotInCameraFrame` feeds the exported metadata and therefore
+    /// every ground-truth gaze label. It must report the dot, not the position
+    /// the participant is asked to stand in — an earlier refactor derived one
+    /// from the other, so moving the head target would have silently moved the
+    /// recorded dot with it.
+    func testExportedDotIsTheDotAndNotTheHeadTarget() {
+        let geometry = reportedGeometry()
+        let dotInCamera = geometry.dotInCameraFrame()
+        let dot = geometry.dotOffsetFromCamera
+
+        // camera x = −userUp, per AlignmentConvention.
+        XCTAssertEqual(dotInCamera.x, -dot.userUpMeters, accuracy: 1e-9)
+        XCTAssertNotEqual(dotInCamera.x,
+                          -geometry.expectedFaceOffset.userUpMeters,
+                          accuracy: 1e-6)
+    }
+
+    /// At the position the participant is guided to, the gaze must come out
+    /// level. This is the property the whole correction exists for: neutral is
+    /// the origin of the gaze field, so a tilt here tilts the entire field.
+    func testGazeIsLevelAtTheGuidedPosition() throws {
+        let geometry = reportedGeometry()
+        let dot = geometry.dotInCameraFrame()
+        let target = geometry.expectedFaceOffset
+
+        // Head at the guided position, facing the screen, 35 cm away.
+        //
+        // The neutral rotation is NOT the identity. ARKit's camera frame is
+        // landscape-native: camera +x is the user's DOWN and +y their right
+        // (the mapping AlignmentConvention encodes). So the face axes map as
+        // face +x (right) → camera +y, face +y (up) → camera −x, and face +z
+        // (out of the face) → camera +z. Using the identity here instead sends
+        // the eye offset out sideways and the test measures nothing real.
+        let distance: Float = 0.35
+        let pose = simd_float4x4(
+            SIMD4<Float>(0, 1, 0, 0),      // face right  → camera +y
+            SIMD4<Float>(-1, 0, 0, 0),     // face up     → camera −x
+            SIMD4<Float>(0, 0, 1, 0),      // face out    → camera +z
+            SIMD4<Float>(Float(-target.userUpMeters),
+                         Float(target.userRightMeters), -distance, 1))
+
+        let angles = try XCTUnwrap(EyeInHeadGeometry.angles(
+            cameraFromFace: pose,
+            dotInCamera: SIMD3<Float>(Float(dot.x), Float(dot.y), Float(dot.z)),
+            side: 0))
+        XCTAssertEqual(angles.pitch, 0, accuracy: 0.5,
+                       "a correctly positioned participant must gaze level, "
+                       + "not \(angles.pitch)° down")
     }
 
     /// Camera and dot are both horizontally centred, so there is nothing to

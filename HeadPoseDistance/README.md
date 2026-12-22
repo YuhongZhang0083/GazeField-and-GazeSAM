@@ -10,10 +10,23 @@ A native iPhone experimental measurement tool that:
    right, and the four diagonals) — instructions only, never extra targets.
 6. Exports the recorded distance and head-pose data as CSV and JSON.
 
+7. Optionally drives a paired **Project Aria** recording on a Mac over the
+   USB-C cable, so one Start/Stop captures head pose and the eye cameras
+   together, and uploads its head poses for offline analysis (see
+   [Recording the Aria glasses](#recording-the-aria-glasses-too)).
+
 **Phase 1 deliberately contains no eye-gaze estimation of any kind** — no
 pupil/iris segmentation, no gaze rays, no gaze calibration, no gaze maps or
-heat maps, no `leftEyeTransform`/`rightEyeTransform` analysis, no ML models,
-and no network communication. All processing happens on-device.
+heat maps, no `leftEyeTransform`/`rightEyeTransform` analysis, and no ML
+models. All measurement processing happens on-device.
+
+> **Note on the original "no network communication" rule.** That still holds
+> for the measurement app as such, but it is no longer literally true of the
+> binary: the optional Aria relay opens a TCP listener. It is off by default,
+> and when on it accepts only loopback connections handed over by the USB
+> cable — nothing is advertised on Wi-Fi, nothing leaves the cable, and no
+> measurement data is transmitted (only start/stop commands and a clock ping).
+> With the toggle off the app behaves exactly as before.
 
 ---
 
@@ -52,7 +65,11 @@ HeadPoseDistance/
 │   │                FreeExplorationController ← coverage-driven state machine,
 │   │                HeadDirectionTarget, FaceAlignmentEvaluator,
 │   │                RecordingProtocolController ← phase vocabulary)
-│   ├── Visualization/ (VirtualHeadView ← generic 3D head, VirtualHeadOrientation)
+│   ├── Link/       (LinkProtocol ← wire format + ClockAgreement,
+│   │                PhoneLinkServer ← USB listener the Mac dials into)
+│   ├── Marker/     (ArUcoMarker ← CalibMe marker #128, CalibMeMarkerLayout,
+│   │                CalibMeMarkerRun, CalibMeMarkerModel ← plain marker mode)
+│   ├── Visualization/ (VirtualHeadView ← generic 3D head, eyes hold the dot, VirtualHeadOrientation)
 │   ├── Preview/    (CameraPreviewRenderer — debug view only, off by default)
 │   ├── Recording/SessionRecorder.swift
 │   ├── Models/     (MeasurementSample, SessionMetadata, SessionSummary)
@@ -60,7 +77,7 @@ HeadPoseDistance/
 │   ├── Pipeline/   (MeasurementPipeline, MeasurementSnapshot)
 │   ├── ViewModels/MeasurementViewModel.swift
 │   └── Views/      (ContentView, DeviceCheck, Instructions, Measurement,
-│                    Results, Debug, CalibrationSheet)
+│                    Results, Debug, CalibrationSheet, CalibMeMarker)
 └── HeadPoseDistanceTests/              ← XCTest unit tests (no device needed)
 ```
 
@@ -199,38 +216,49 @@ That is the whole protocol. No target, no pacing, no fixed order.
 ### The grid
 
 `CoverageGrid` bins neutral-relative (yaw, pitch) into a **17 × 17 grid over a
-±32° square field** — 289 cells, **249 of them required**. The extent is set by
-where fixation breaks: the eye's comfortable rotation limit is ~±30° (mechanical
-~±45°), and ARKit starts losing the face past ~±35° of yaw, so a wider field would
-only add cells nobody can reach with the dot still fixated.
+±33° × ±28° field** — 289 cells, **225 of them required**.
 
-Which cells are required is a **radial reachability cap**
-(`coverageMaxCombinedDegrees`, 34°), not a shape preference: what bounds the
-reachable region of the plane is total eye-in-head rotation, so that region is a
-disc. At ±32° the box corners demand **42.6°** of combined rotation — past the
-eye's range while fixation is held — so requiring them would stall every session.
-The cap trims only diagonals; the full ±30.1° reach along each axis stays
-required, and a test enforces that.
+The extents match the field the chin-rest reference dataset actually spans
+(`realtime_hu/gazefield`, 2866 samples): yaw reached ±33.3°, pitch only ±21.2° — though that pitch figure was the
+reference rig's *screen* limit, not the neck's, and a live session later hit
+the resulting ceiling at +20.9°, which is why pitch is now ±28°.
+Yaw is separately bounded by ARKit, which starts losing the face past ~±35°.
 
-Crucially the widened field is a **strict superset** of the previous ±25° square
-field: its farthest required cell sat at 32.6°, inside the 34° cap, while axis
-reach grows from 23.1° to 30.1°. Nothing that used to be measured dropped out —
-also enforced by test.
+Which cells are required is an **ellipse in normalized coordinates** — each axis
+divided by its own amplitude before the radius is taken
+(`coverageRequiredRadiusFraction`, 1.0 = the inscribed ellipse). Corner cells
+stay optional but are still recorded; data beyond the required region is never
+discarded.
 
-The field is **square** on purpose. An earlier version clipped pitch to ±18° on
-the theory that comfortable eye-in-head range is narrower vertically; in practice
-the same extent is reachable in both axes, and the asymmetry just left the upper
-and lower FOV unmeasured — the same extrapolation problem as excluded corners, in
-a different direction. A square field with a square grid also makes cells
-isotropic, so the grid reads as an undistorted map of head direction.
+#### The field is not square, and that was a real bug
+
+An earlier version used a ±32° **square** field with the required region capped
+on √(yaw² + pitch²) in **raw degrees**. That silently assumes the two axes are
+equally reachable. They are not — the eye reaches about 50% further in yaw than
+in pitch — and the assumption made the protocol **unable to terminate**:
+
+- 249 cells were required, needing 224 for the 0.90 completion fraction;
+- but **66 of them (27%) sat beyond |pitch| = 21.2°**, past anything the
+  reference dataset ever reached;
+- so coverage was capped at **183 / 249 = 73%**, short of the 90% threshold no
+  matter how long anyone moved.
+
+Normalizing per-axis before taking the radius makes the required region match
+the shape of the field it describes. A test now asserts that every required cell
+lies within the demonstrated reachable yaw *and* pitch, so this class of bug
+cannot return silently.
+
+As a backstop, `coveragePlateauSeconds` (25 s) flags when no required cell has
+completed for a while. It never ends the recording — it just tells the operator
+that further movement is not adding cells, turning any future mis-set field into
+a visible annoyance rather than an unfinishable session.
 
 Grid dimensions are **odd** deliberately: an even grid puts a cell *boundary* at
 neutral, so the resting pose straddles two cells and the current-cell marker
 flickers between them.
 
-Cells are 3.76° square, so the **largest hole a "covered" field can contain is
-half a cell diagonal = 2.66°** — inside the heatmap kernel's `--sigma-min 3`. 17
-is the smallest odd count that holds that guarantee at the wider extent.
+Cells are 3.88° × 3.29°, so the **largest hole a "covered" field can contain is
+half a cell diagonal = 2.30°** — inside the heatmap kernel's `--sigma-min 3`.
 That is the number that matters: it bounds what the kernel ever has to bridge by
 extrapolation. `coverageRequiresCorners: false` falls back to the inscribed
 ellipse, gentler on the corners (they demand the largest combined rotation) but
@@ -246,7 +274,7 @@ round-trips from its own centre**, the invariant that catches this class of bug.
 
 - A cell needs `coverageSamplesPerCell` (8, ≈0.13 s at 60 Hz) samples before it
   counts. That dwell requirement stops a fast swing through a cell from claiming
-  it on one or two frames. 249 cells × 8 samples ≈ 33 s of pure dwell; travel
+  it on one or two frames. 225 cells × 8 samples ≈ 30 s of pure dwell; travel
   between cells dominates the real session length, which projects to ~150 s at the
   fill rate observed on device (~0.6 s per cell).
 - Samples only count while the protocol is unpaused (face tracked, phone still,
@@ -257,11 +285,10 @@ round-trips from its own centre**, the invariant that catches this class of bug.
   outside are ignored, so the coverage claim stays honest.
 - Cells outside the ellipse are never required but are still counted — extra
   data is never discarded.
-- The session ends at `coverageCompletionFraction` (0.90), not 1.0: cells at the
-  cap still demand ~34° and are hard for some people. At 249 required cells this
-  allows **24 misses — enough to absorb an entire 17-cell edge row**, which is the
-  realistic failure mode: downward head pitch needs the eye to roll *up*, its most
-  limited direction. Stopping early is safe: coverage is exported per sample.
+- The session ends at `coverageCompletionFraction` (0.90), not 1.0: cells on the
+  ellipse boundary sit at the reference field's extremes and are hard for some
+  people. At 225 required cells this allows **22 misses**. Stopping early is
+  always safe: coverage is exported per sample.
 
 `CoverageGridTests` pins the behaviour that matters, including two negative
 tests that encode the original problem: centre-only movement leaves coverage
@@ -441,7 +468,7 @@ metadata. Everything is **concentric with that dot**, back to front:
 1. Black background.
 2. **Virtual head + head-position boundary**, centered on the dot
    (`CenteredHeadBoundary`). A generic procedurally-built 3D head (SceneKit
-   ellipsoid skull + nose and ear hints — no ARKit face geometry, no camera
+   ellipsoid skull + nose, ear hints and eyes that hold the dot — no ARKit face geometry, no camera
    texture, nothing identifying, nothing persisted)
    rotates in real time with the neutral-relative yaw/pitch/roll
    (`VirtualHeadOrientation`, mirror semantics), shifts with the measured
@@ -559,9 +586,149 @@ multiplier in `HeadPoseConvention` (one isolated place) — nothing else.
   (`MeasurementConfig`); small hand tremor is tolerated ("minor"), so a
   tripod/stand is recommended for best data.
 
+## Recording the Aria glasses too
+
+The app can act as the session master for a paired Project Aria recording: one
+**Start** rolls both the head-pose recording and the glasses' RGB + eye
+cameras, and one **Stop** ends both.
+
+iOS cannot talk to the glasses directly — the Aria Client SDK is desktop-only
+and Meta's companion app exposes no API — so a Mac relays. The USB-C cable
+carries the commands over usbmux (the same channel Xcode uses), which needs
+nothing installed on the Mac beyond what already runs there.
+
+**To use it:**
+
+1. On the Mac, in `../aria_gaze_capture/`:
+   `python aria_dual_stream.py --interface usb --phone-link`
+2. Connect the iPhone to the Mac with the USB-C cable (leave it connected for
+   the whole session — it also keeps the phone charged through a long run).
+3. In the app, on the Instructions screen, turn on **"Record Aria glasses
+   too"**. Wait for the indicator to read **Aria ready** (green).
+4. Run the session normally. Start/Stop now drive both.
+
+The indicator is deliberately three-state: green only once the relay reports
+the RGB **and** eye streams actually delivering frames. "Mac connected — no
+Aria frames" (yellow) is the known 0-frames failure — the relay is fine but the
+glasses are not streaming, so check the troubleshooting section in
+`../aria_gaze_capture/README.md`.
+
+**Recording refuses to start unless the glasses confirm.** A phone session with
+no matching eye data cannot be used for the gaze-field fit, so the app fails at
+the start rather than producing an unusable half. Stop, by contrast, always
+stops the phone recording even if the relay is unreachable.
+
+### Head poses reach the Mac automatically
+
+At the end of a paired session the app uploads its head poses over the link, and
+the Mac writes them into the capture directory as `phone_samples.json`. That
+removes the export/AirDrop step before the offline gaze-field scripts run.
+
+Raw `cameraFromFaceTransform` matrices are sent rather than computed angles, so
+the labelling geometry — parallax and per-eye vergence — lives only in
+`gaze_labels.py` instead of a Swift copy free to drift from it.
+
+**The gaze field itself is built and viewed on the Mac**, not in the app:
+`aria_gaze_capture/gazefield_run.py <session>`. Pupil segmentation needs SAM 2
+and the eye video, neither of which belongs on the phone.
+
+Paired exports carry `ariaSession`, `ariaClockOffsetSeconds`, and
+`ariaClockRTTSeconds` in the JSON metadata; `host = timestamp_unix +
+ariaClockOffsetSeconds` converts the CSV to the Mac's clock. The offset is
+measured by a ping every 10 s and is good to a millisecond or two over the
+cable. These fields are absent for phone-only sessions.
+
+## CalibMe marker mode
+
+A separate, plain mode that replicates the collection step of CalibMe (Santini
+et al., CHI 2017) on the phone, so the two calibration-label sources can be
+compared: CalibMe's marker seen by the glasses' scene camera, against this
+app's head pose from TrueDepth.
+
+It shows **one ArUco marker on a white screen and nothing else**. The
+participant fixates the centre of the marker and moves the head (or the phone)
+in a spiral. The calibration labels are not computed here: they come from
+detecting the marker in the Aria RGB video afterwards.
+
+**To use it:**
+
+1. On the Instructions screen, turn on **"Record Aria glasses too"** and wait
+   for **Aria ready**, as for a normal session.
+2. Scroll down and tap **Open CalibMe Marker Mode**.
+3. Set the marker size with the stepper if needed, then tap **Start**.
+4. The participant fixates the marker centre and moves the head. Tap **Stop**
+   when finished. Repeat for as many runs as needed.
+5. **Export runs (JSON)** writes one file with every run since the screen was
+   opened.
+
+It is plain on purpose, because CalibMe is: the participant starts and stops
+the run, and there is no guidance, no sample gating, no coverage rule and no
+head tracking. No AR session runs on this screen, so no head pose is recorded
+and nothing is uploaded to the Mac at the end.
+
+### The marker
+
+`DICT_4X4_250` id **128**, the marker CalibMe selected. The paper says its
+black border was enlarged "from the default size to reduce blurring effects"
+but not by how much; this app uses a border **two cells wide** (OpenCV's
+default is one). That is an assumption. It is recorded with every run as
+`markerBorderBits`, and the detector has to be given the same number:
+
+```python
+params = cv2.aruco.DetectorParameters()
+params.markerBorderBits = 2
+```
+
+The centre of marker 128 is the corner where its single white cell meets its
+white 2 x 2 block, so there is a natural point to fixate and no dot is drawn on
+it.
+
+The marker is drawn at whole device pixels per cell and shown 1:1, so no edge
+is resampled. Its size defaults to 50 mm and is clamped so that one white cell
+remains on each side. The millimetres come from the same points-per-inch
+approximation as the dot geometry (within about 4% across Face ID iPhones).
+CalibMe's mapping uses only the marker centre in the scene image, so the size
+matters only if it is used to estimate the marker's distance; measure it once
+with a ruler if so.
+
+### With the Aria relay
+
+Start sends the usual `start_session` with mode `calibme_marker`, so the Mac
+records `rgb.mp4` and `eye.mp4` into a normal capture directory and writes
+`"recording_mode": "calibme_marker"` into its `session.json`. No change to
+`aria_dual_stream.py` is needed. As in the other modes, **the run refuses to
+start unless the glasses confirm**, and Stop always ends the phone side even if
+the Mac cannot be reached.
+
+With the relay off, Start and Stop only log times on the phone; record the
+glasses some other way and align by the Unix times.
+
+### Export
+
+One JSON file, `CalibMeMarker_<start>_<n>runs.json`, with a `runs` array. Each
+run has `sessionID`, `recordingMode`, the marker (`markerDictionary`,
+`markerID`, `markerBorderBits`, `markerCellsPerSide`, `markerSideMillimeters`,
+`markerSidePoints`, `markerSidePixels`, `markerCenterXPoints`,
+`markerCenterYPoints`), the screen size and scale, `startedUnixSeconds`,
+`endedUnixSeconds`, `durationSeconds`, `interrupted` (the app left the
+foreground during the run), and, for paired runs, `ariaSession`,
+`ariaClockOffsetSeconds` and `ariaClockRTTSeconds`.
+
+### Not yet verified on a device
+
+This mode was written without access to Xcode or a phone. The marker pattern
+and the run logic are covered by unit tests, but the screen itself has not been
+seen on a device. Check on first use that the marker is sharp, centred and
+clear of the controls, that the screen stays awake, and that OpenCV detects
+the marker in an Aria RGB frame.
+
 ## Privacy
 
-- All processing is on-device. Nothing is transmitted.
+- All measurement processing is on-device. No measurement data is transmitted.
+- The optional Aria relay (above) is off by default. When on, the app opens a
+  TCP listener that accepts only the loopback connection handed over by the USB
+  cable; it is never advertised on Wi-Fi. Only start/stop commands, a clock
+  ping, and the session UUID cross the link — no samples, and no images.
 - No RGB/IR images, depth-map images, face meshes, or biometric templates are
   ever saved or exported — only the numerical measurements listed in
   `MeasurementSample` plus anonymous session metadata (UUID, device model,
@@ -581,6 +748,14 @@ rejection, center tolerance), and camera-preview geometry (portrait rotation,
 selfie mirroring, aspect-fill). None of the tests require TrueDepth hardware;
 run them with **⌘U** or the `xcodebuild … test` command above.
 
+New in the Aria-relay update: `LinkProtocolTests` covers the wire format shared
+with `aria_gaze_capture/phone_link.py` — newline framing, snake_case key names,
+stream reassembly across every possible chunk boundary, forward-compatible
+decoding of unknown fields, the clock-offset maths, and the paired/unpaired
+metadata export. The Mac half has matching tests
+(`python3 -m unittest test_phone_link`), neither of which needs a phone or the
+glasses attached.
+
 New in the guided-protocol update: `GuidedMovementControllerTests` (no
 time-based advancement, direction/diagonal detection, wrong-direction and
 too-fast feedback, hold requirement, return-to-neutral requirement,
@@ -589,6 +764,14 @@ reasons, retry-on-timeout, completion only after all eight stages, sample
 phase labeling), `VirtualHeadOrientationTests` (mirror-convention mapping),
 and `FaceAlignmentTests` (distance band, lateral cues, cue priority,
 stage-transition JSON round-trip).
+
+New in the CalibMe marker mode: `CalibMeMarkerTests` covers the marker pattern
+(pinned to the bits `cv2.aruco` gives for `DICT_4X4_250` id 128), the black
+border, the rendered image at an exact pixel size, the on-screen size (whole
+device pixels per cell, the white cell kept on each side, the height share,
+degenerate inputs), and the run record (a phone-only run's marker and duration,
+an interrupted run, a run refused when the relay is on but the Mac is not
+connected, and the JSON export).
 
 New in the free-exploration update:
 
@@ -601,7 +784,7 @@ New in the free-exploration update:
 - `CoverageGridTests` — full-rectangle required-cell count, **every required cell
   reachable from its own centre**, whole-field completability, completion
   surviving the loss of all four corners **and of an entire bottom row**,
-  largest-possible-gap against the heatmap kernel, field extent bounds, a **square
+  largest-possible-gap against the heatmap kernel, field extent bounds, an asymmetric-field
   field extending as far up as right**, the **radial cap trimming only diagonals
   and never the axes**, the widened field being a **strict superset** of the
   previous one, an uncapped grid requiring every cell, neutral landing on a cell

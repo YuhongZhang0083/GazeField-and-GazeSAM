@@ -33,7 +33,8 @@ struct MeasurementView: View {
                 // fixation dot. Dimmed during recording so the red dot stays
                 // dominant.
                 CenteredHeadBoundary(snapshot: viewModel.snapshot,
-                                     opacity: headOpacity)
+                                     opacity: headOpacity,
+                                     showsEyes: viewModel.showsEyes)
                     .position(anchor)
 
                 // Coverage grid (free exploration only), co-located with the
@@ -92,6 +93,14 @@ struct MeasurementView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(viewModel.neutralCaptureMessage ?? "")
+        }
+        .alert("Aria Relay",
+               isPresented: Binding(
+                get: { viewModel.ariaLinkMessage != nil },
+                set: { if !$0 { viewModel.ariaLinkMessage = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(viewModel.ariaLinkMessage ?? "")
         }
     }
 
@@ -277,6 +286,12 @@ struct MeasurementView: View {
 
     private var bottomBar: some View {
         VStack(spacing: 8) {
+            if viewModel.ariaLinkEnabled {
+                HStack {
+                    AriaLinkStatusView(link: viewModel.phoneLink)
+                    Spacer()
+                }
+            }
             modePicker
             if viewModel.snapshot.stage == .recording
                 || viewModel.snapshot.stage == .paused {
@@ -289,6 +304,12 @@ struct MeasurementView: View {
                     if viewModel.snapshot.recordingMode == .freeExploration {
                         let coverage = viewModel.snapshot.guidance?.coverage
                         Text("\(coverage?.coveredCells ?? 0)/\(coverage?.requiredCells ?? 0) cells")
+                        if coverage?.hasPlateaued == true {
+                            // Not a completion condition — just tells the
+                            // operator that grinding on is not adding cells.
+                            Text("· plateaued, Stop is safe")
+                                .foregroundStyle(.orange)
+                        }
                     } else if let guidance = viewModel.snapshot.guidance {
                         Text("Stage \(min(guidance.stageIndex + 1, guidance.stageCount)) of \(guidance.stageCount)")
                     }
@@ -320,10 +341,20 @@ struct MeasurementView: View {
                 ProgressView()
                 Text("Hold still…").font(.callout)
             case .neutralReady:
-                Button("Start \(viewModel.recordingMode.displayName) Recording") {
+                Button {
                     viewModel.startRecording()
+                } label: {
+                    if viewModel.isAwaitingAria {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text("Start \(viewModel.recordingMode.displayName) Recording")
+                    }
                 }
                 .buttonStyle(.borderedProminent)
+                // With the relay on, the glasses must be reachable before a
+                // participant is asked to do anything.
+                .disabled(viewModel.isAwaitingAria
+                          || (viewModel.ariaLinkEnabled && !viewModel.phoneLink.state.isConnected))
                 Button("Recapture Neutral") { viewModel.recaptureNeutral() }
                     .buttonStyle(.bordered)
             case .recording:
@@ -558,65 +589,60 @@ struct DirectionChecklist: View {
 /// pulled the gaze down to check progress, which contaminated exactly the
 /// samples it was reporting on.
 ///
-/// Each square is a patch of the (yaw, pitch) field: left/right is head yaw,
-/// up/down is head pitch, mirrored to match the virtual head, so turning right
-/// moves the marker right. A square fills in as samples accumulate there and
-/// goes solid once it has enough. The thin outline is the cell the head is in
-/// right now, which makes the grid read as a map rather than a meter.
+/// The field is drawn as one **continuous** surface, not a mosaic of cells.
+/// Left/right is head yaw, up/down is head pitch, mirrored to match the virtual
+/// head, so turning right moves the marker right. The surface warms from grey
+/// to green as samples accumulate, and a soft highlight marks where the head is
+/// pointing right now, which makes it read as a map rather than a meter.
+///
+/// Coverage is still *counted* in discrete cells — that is what guarantees the
+/// field gets sampled everywhere — but the cell boundaries mean nothing to the
+/// participant. Drawing them made the display read as 289 independent targets
+/// to tick off, when the thing being communicated is one region filling in.
 struct CenteredCoverageGrid: View {
     let coverage: ExplorationGuidanceState
 
-    /// Sized so 17 × 17 cells span 126 × 126 pt — inside the 136 × 154 pt
-    /// alignment oval, and 2.2° of visual angle at 55 cm (3.0° at 41 cm), so it
-    /// still fits within the fovea. Cells are 6–8 arcmin, still well above the
-    /// ~1 arcmin acuity limit, so they stay individually distinguishable.
-    ///
-    /// Square, because the field is square: one cell is the same number of
-    /// degrees horizontally and vertically, so the grid reads as an undistorted
-    /// map of head direction.
-    private let cellSize: CGFloat = 6
-    private let spacing: CGFloat = 1.5
+    /// 126 × 126 pt — inside the 136 × 154 pt alignment oval, and 2.2° of
+    /// visual angle at 55 cm (3.0° at 41 cm), so the whole field is readable
+    /// while fixating the dot, with no eye movement.
+    private let side: CGFloat = 126
 
     var body: some View {
-        VStack(spacing: spacing) {
-            ForEach(0..<coverage.rows, id: \.self) { row in
-                HStack(spacing: spacing) {
-                    ForEach(0..<coverage.columns, id: \.self) { column in
-                        cell(column: column, row: row)
-                    }
-                }
+        ZStack {
+            if let image = CoverageFieldImage.make(columns: coverage.columns,
+                                                   rows: coverage.rows,
+                                                   fill: coverage.cellFill,
+                                                   required: coverage.cellRequired) {
+                Image(decorative: image, scale: 1)
+                    .resizable()
+                    .interpolation(.high)
             }
+            currentPositionMarker
         }
+        .frame(width: side, height: side)
         .allowsHitTesting(false)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Coverage \(coverage.coveredCells) of \(coverage.requiredCells) cells")
     }
 
+    /// Where the head is pointing. A soft disc rather than a cell outline:
+    /// with no cell boundaries drawn, an outlined square would reintroduce the
+    /// grid at exactly the place the eye is drawn to.
     @ViewBuilder
-    private func cell(column: Int, row: Int) -> some View {
-        let index = row * coverage.columns + column
-        let required = coverage.cellRequired.indices.contains(index)
-            ? coverage.cellRequired[index] : false
-        let fill = coverage.cellFill.indices.contains(index) ? coverage.cellFill[index] : 0
-        let isCurrent = coverage.currentColumn == column && coverage.currentRow == row
-
-        RoundedRectangle(cornerRadius: 2)
-            .fill(color(required: required, fill: fill))
-            .frame(width: cellSize, height: cellSize)
-            .overlay(
-                RoundedRectangle(cornerRadius: 2)
-                    .stroke(Color.white.opacity(isCurrent ? 0.9 : 0), lineWidth: 1.2)
-            )
-    }
-
-    /// Empty → faint grey; partially sampled → dim green; complete → solid
-    /// green. Cells outside the elliptical field are barely drawn: they convey
-    /// the shape of the field without implying they need filling.
-    private func color(required: Bool, fill: Double) -> Color {
-        guard required else { return Color.white.opacity(0.05) }
-        if fill >= 1 { return Color.green.opacity(0.85) }
-        if fill <= 0 { return Color.white.opacity(0.16) }
-        return Color.green.opacity(0.22 + 0.45 * fill)
+    private var currentPositionMarker: some View {
+        if let column = coverage.currentColumn, let row = coverage.currentRow {
+            let centre = CoverageFieldImage.cellCenterFraction(
+                column: column, row: row,
+                columns: coverage.columns, rows: coverage.rows)
+            Circle()
+                .fill(
+                    RadialGradient(colors: [Color.white.opacity(0.95),
+                                            Color.white.opacity(0)],
+                                   center: .center, startRadius: 0, endRadius: 6)
+                )
+                .frame(width: 12, height: 12)
+                .position(x: centre.x * side, y: centre.y * side)
+        }
     }
 }
 
@@ -635,6 +661,7 @@ struct CenteredHeadBoundary: View {
     /// stays dominant, and recedes further in free exploration, where the
     /// coverage grid is drawn on top of it and must stay legible.
     var opacity: Double
+    var showsEyes: Bool = true
 
     // The oval hugs the head with a small margin at the neutral distance
     // (the head fills ~85% of its frame — see VirtualHeadView's
@@ -657,7 +684,10 @@ struct CenteredHeadBoundary: View {
                 userRightOffsetMeters: snapshot.alignment.userRightOffsetMeters,
                 userUpOffsetMeters: snapshot.alignment.userUpOffsetMeters,
                 distanceDeviationMeters: snapshot.distanceDeviationMeters,
-                faceTracked: snapshot.faceTracked)
+                faceTracked: snapshot.faceTracked,
+                leftEyeInHead: snapshot.leftEyeInHead,
+                rightEyeInHead: snapshot.rightEyeInHead,
+                showsEyes: showsEyes)
                 .frame(width: headSize.width, height: headSize.height)
 
             // Alignment cue sits ABOVE the hold ring (radius 104 in

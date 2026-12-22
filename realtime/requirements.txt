@@ -1,0 +1,11 @@
+# Python 3.10 or 3.11 (Project Aria Client SDK).
+projectaria-client-sdk
+numpy
+pandas
+matplotlib
+# contrib build: cv2.aruco is used for the AprilTag screen mapping
+opencv-contrib-python
+onnxruntime          # or onnxruntime-gpu
+PyQt6                # fixation_grid_interface.py
+# Optional: calibration-backed tracked-surface mode in aria_live_stream_apriltag_surface.py
+# projectaria-tools

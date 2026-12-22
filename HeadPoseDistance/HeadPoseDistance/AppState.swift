@@ -6,6 +6,9 @@ enum AppPhase {
     case instructions
     case measurement
     case results
+    /// Plain CalibMe marker mode: one ArUco marker on a white screen. Reached
+    /// from the instructions screen; runs no AR session.
+    case calibMeMarker
 }
 
 /// Stage inside the live-measurement screen. Driven by the pipeline.

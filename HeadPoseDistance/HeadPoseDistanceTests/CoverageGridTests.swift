@@ -10,49 +10,88 @@ final class CoverageGridTests: XCTestCase {
 
     // MARK: - Geometry
 
-    /// Every cell inside the reachability cap is required; only cells past it
-    /// are exempt. At ±32° with a 34° cap that is 249 of 289.
-    func testRequiredFieldIsEverythingInsideTheReachabilityCap() {
+    /// Every cell inside the required ellipse is required; corners are exempt.
+    /// At ±33° × ±21° that is 225 of 289.
+    func testRequiredFieldIsTheInscribedEllipse() {
         let grid = makeGrid()
         XCTAssertEqual(grid.columns * grid.rows, 289)
-        XCTAssertEqual(grid.requiredCellCount, 249)
+        XCTAssertEqual(grid.requiredCellCount, 225)
         for row in 0..<grid.rows {
             for column in 0..<grid.columns {
-                let inside = grid.cellCombinedDegrees(column: column, row: row)
-                    <= config.coverageMaxCombinedDegrees
+                let inside = grid.cellNormalizedRadius(column: column, row: row)
+                    <= config.coverageRequiredRadiusFraction
                 XCTAssertEqual(grid.isRequired(column: column, row: row), inside,
-                               "cell (\(column), \(row)) requirement must follow the cap")
+                               "cell (\(column), \(row)) requirement must follow the ellipse")
             }
         }
-        // The box corners demand more rotation than the eye has while fixating,
-        // so they must NOT be required.
-        XCTAssertGreaterThan(grid.cellCombinedDegrees(column: 0, row: 0), 40)
+        // The box corners sit past 1.0 in normalized coordinates — outside.
+        XCTAssertEqual(grid.cellNormalizedRadius(column: 0, row: 0), 1.33, accuracy: 0.02)
         XCTAssertFalse(grid.isRequired(column: 0, row: 0))
     }
 
-    /// The widened field must be a strict superset of the previous ±25° square
-    /// field: nothing that used to be required may drop out. Reach along each
-    /// axis grows from 23.1° to 30.1°.
-    func testWidenedFieldStrictlyContainsThePreviousField() {
+    /// REGRESSION — the bug that made a session unfinishable.
+    ///
+    /// The field was ±32° square with the required region capped on
+    /// √(yaw² + pitch²) in raw degrees. That treats yaw and pitch as equally
+    /// reachable, and they are not: the chin-rest reference dataset spans ±33.3°
+    /// of yaw but only ±21.2° of pitch. 27% of the required cells therefore sat
+    /// beyond any reachable pitch, capping coverage at 73% against a 90%
+    /// threshold — no session could ever complete.
+    ///
+    /// The guarantee restored here: every required cell must lie within the yaw
+    /// and pitch a person actually reaches.
+    ///
+    /// The pitch bound is deliberately *not* the reference dataset's ±21.2°.
+    /// That was its rig's screen limit, and a real session hit the resulting
+    /// ceiling at +20.9°. The bound below is the neck's practical range while
+    /// fixation is held.
+    func testEveryRequiredCellLiesWithinTheDemonstratedReachableField() {
         let grid = makeGrid()
-        let previous = CoverageGrid(columns: 13, rows: 13,
-                                    yawAmplitudeDegrees: 25, pitchAmplitudeDegrees: 25,
-                                    samplesPerCell: 8,
-                                    maxCombinedDegrees: .greatestFiniteMagnitude)
-        for row in 0..<previous.rows {
-            for column in 0..<previous.columns
-            where previous.isRequired(column: column, row: row) {
-                let old = previous.cellCombinedDegrees(column: column, row: row)
-                XCTAssertLessThanOrEqual(old, config.coverageMaxCombinedDegrees,
-                                         "old required cell at \(old)° must still be inside the cap")
+        let reachableYaw = 33.3    // reference dataset max |yaw|
+        let reachablePitch = 28.0  // neck range, not the reference screen limit
+
+        for row in 0..<grid.rows {
+            for column in 0..<grid.columns where grid.isRequired(column: column, row: row) {
+                let c = grid.cellCenter(column: column, row: row)
+                let yaw = abs(c.u * grid.yawAmplitudeDegrees)
+                let pitch = abs(c.v * grid.pitchAmplitudeDegrees)
+                XCTAssertLessThanOrEqual(
+                    pitch, reachablePitch,
+                    "required cell (\(column), \(row)) demands \(pitch)° of pitch, "
+                    + "beyond anything the reference dataset reached")
+                XCTAssertLessThanOrEqual(yaw, reachableYaw,
+                                         "required cell (\(column), \(row)) demands \(yaw)° of yaw")
             }
         }
+    }
 
-        func axisReach(_ g: CoverageGrid) -> Double {
-            g.cellCenter(column: g.columns - 1, row: g.rows / 2).u * g.yawAmplitudeDegrees
-        }
-        XCTAssertGreaterThan(axisReach(grid), axisReach(previous) + 5,
-                             "the point of widening is materially more axis reach")
+    /// The completion threshold has to be satisfiable: covering the whole
+    /// required set must clear it with room to spare, or the protocol is again
+    /// relying on people hitting every last extreme cell.
+    func testCompletionThresholdIsSatisfiable() {
+        let grid = makeGrid()
+        XCTAssertEqual(grid.requiredCellCount, 225)
+        // The controller finishes on `coveredFraction >= completionFraction`,
+        // so the cell count needed is the ceiling of the product.
+        let needed = Int((Double(grid.requiredCellCount)
+                          * config.coverageCompletionFraction).rounded(.up))
+        XCTAssertEqual(needed, 203)
+        XCTAssertLessThan(needed, grid.requiredCellCount,
+                          "completion must tolerate at least some misses")
+        XCTAssertGreaterThanOrEqual(
+            Double(needed) / Double(grid.requiredCellCount),
+            config.coverageCompletionFraction,
+            "the derived cell count must actually clear the fraction the controller tests")
+    }
+
+    /// The field is deliberately wider than it is tall. A square field is
+    /// exactly what caused the termination bug, so lock the asymmetry in.
+    func testFieldIsWiderThanItIsTall() {
+        let grid = makeGrid()
+        XCTAssertGreaterThan(grid.yawAmplitudeDegrees,
+                             grid.pitchAmplitudeDegrees * 1.1,
+                             "the reachable field is far wider than tall; a square "
+                             + "field demands pitch nobody delivers")
     }
 
     /// THE INVARIANT THAT MATTERS: every required cell must be reachable. Each
@@ -115,11 +154,11 @@ final class CoverageGridTests: XCTestCase {
                                     "the threshold must tolerate losing the four corners")
     }
 
-    /// Raising the cap out of the way requires the full rectangle again.
+    /// Raising the required radius out of the way requires the full rectangle.
     func testUncappedGridRequiresEveryCell() {
         let grid = CoverageGrid(columns: 17, rows: 17,
                                 yawAmplitudeDegrees: 32, pitchAmplitudeDegrees: 32,
-                                samplesPerCell: 8, maxCombinedDegrees: 1000)
+                                samplesPerCell: 8, requiredRadiusFraction: 1000)
         XCTAssertEqual(grid.requiredCellCount, grid.columns * grid.rows)
         XCTAssertTrue(grid.isRequired(column: 0, row: 0))
     }
@@ -154,35 +193,47 @@ final class CoverageGridTests: XCTestCase {
     /// The field must actually span the range the protocol claims, and not
     /// beyond what the eye can hold fixation through.
     func testFieldExtentSpansTheUsableRange() {
-        for amplitude in [config.coverageYawAmplitudeDegrees,
-                          config.coveragePitchAmplitudeDegrees] {
-            XCTAssertGreaterThanOrEqual(amplitude, 30)
-            // Past ~35° ARKit starts losing the face and fixation breaks, so a
-            // wider field would only add cells nobody can reach.
-            XCTAssertLessThanOrEqual(amplitude, 35)
-        }
+        // Yaw: past ~35° ARKit starts losing the face and fixation breaks, so a
+        // wider field would only add cells nobody can reach.
+        XCTAssertGreaterThanOrEqual(config.coverageYawAmplitudeDegrees, 30)
+        XCTAssertLessThanOrEqual(config.coverageYawAmplitudeDegrees, 35)
+        // Pitch: wide enough that a participant is not clipped — a real session
+        // reached +20.9° — but still narrower than yaw, which is the asymmetry
+        // the whole elliptical field exists to express.
+        XCTAssertGreaterThanOrEqual(config.coveragePitchAmplitudeDegrees, 24)
+        XCTAssertLessThan(config.coveragePitchAmplitudeDegrees,
+                          config.coverageYawAmplitudeDegrees)
     }
 
-    /// Vertical extent must equal horizontal: an earlier asymmetric field
-    /// (±25 × ±18) simply left the upper and lower FOV unmeasured, which is the
-    /// same extrapolation problem as the excluded corners.
-    func testFieldIsSquareSoVerticalExtentMatchesHorizontal() {
-        XCTAssertEqual(config.coverageYawAmplitudeDegrees,
-                       config.coveragePitchAmplitudeDegrees, accuracy: 1e-9)
+    /// The field reaches full amplitude on **both** axes, each measured against
+    /// its own extent.
+    ///
+    /// This replaces an assertion that the two amplitudes be *equal*. A square
+    /// field was adopted to stop an earlier arbitrary ±25 × ±18 from leaving the
+    /// vertical FOV unmeasured, but squareness is the wrong cure: pitch past
+    /// ~21° cannot be held while fixating, so requiring it does not measure that
+    /// FOV — it just prevents the session from ever finishing. The extents now
+    /// track measured reach per axis, and this test checks the property that was
+    /// actually wanted: neither axis is clipped short of its own amplitude.
+    func testBothAxesReachTheirFullAmplitude() {
         let grid = makeGrid()
         XCTAssertEqual(grid.columns, grid.rows,
-                       "square field needs a square grid for isotropic cells")
+                       "an odd square grid keeps neutral on a cell centre in both axes")
 
-        // Reaching the same angle up as right must land the same distance from
-        // the centre cell in each axis.
-        let angle = config.coverageYawAmplitudeDegrees * 0.9
-        guard let right = grid.cell(yawDegrees: angle, pitchDegrees: 0),
-              let up = grid.cell(yawDegrees: 0, pitchDegrees: angle) else {
+        let centre = (column: grid.columns / 2, row: grid.rows / 2)
+        guard let right = grid.cell(yawDegrees: config.coverageYawAmplitudeDegrees * 0.9,
+                                    pitchDegrees: 0),
+              let up = grid.cell(yawDegrees: 0,
+                                 pitchDegrees: config.coveragePitchAmplitudeDegrees * 0.9) else {
             return XCTFail("both extremes must be inside the field")
         }
-        let centre = (column: grid.columns / 2, row: grid.rows / 2)
         XCTAssertEqual(right.column - centre.column, centre.row - up.row,
-                       "the field must extend as far up as it does right")
+                       "90% of amplitude must land the same number of cells out on each axis")
+
+        // And the extreme cells on each axis stay required, so the widest and
+        // tallest parts of the field are still measured rather than optional.
+        XCTAssertTrue(grid.isRequired(column: grid.columns - 1, row: centre.row))
+        XCTAssertTrue(grid.isRequired(column: centre.column, row: 0))
     }
 
     /// Odd grid dimensions put a cell CENTRE at neutral. An even grid puts a
@@ -234,10 +285,11 @@ final class CoverageGridTests: XCTestCase {
         let left = grid.cell(yawDegrees: -31, pitchDegrees: 0)
         XCTAssertEqual(left?.column, 0)
 
-        let up = grid.cell(yawDegrees: 0, pitchDegrees: 31)
+        // Pitch amplitude is smaller than yaw, so the extremes are nearer zero.
+        let up = grid.cell(yawDegrees: 0, pitchDegrees: 27)
         XCTAssertEqual(up?.row, 0, "positive pitch must map to the TOP row")
 
-        let down = grid.cell(yawDegrees: 0, pitchDegrees: -31)
+        let down = grid.cell(yawDegrees: 0, pitchDegrees: -27)
         XCTAssertEqual(down?.row, 16)
     }
 

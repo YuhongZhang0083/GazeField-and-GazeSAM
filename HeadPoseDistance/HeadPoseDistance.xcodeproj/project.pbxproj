@@ -326,7 +326,9 @@
 				DEVELOPMENT_TEAM = 9FKV382FQM;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = GazeField;
 				INFOPLIST_KEY_NSCameraUsageDescription = "This app uses the front TrueDepth camera to measure face distance and head orientation.";
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Lets the Mac start and stop the Aria glasses recording over the USB cable. No data is sent over Wi-Fi.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -353,7 +355,9 @@
 				DEVELOPMENT_TEAM = 9FKV382FQM;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = GazeField;
 				INFOPLIST_KEY_NSCameraUsageDescription = "This app uses the front TrueDepth camera to measure face distance and head orientation.";
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Lets the Mac start and stop the Aria glasses recording over the USB cable. No data is sent over Wi-Fi.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;

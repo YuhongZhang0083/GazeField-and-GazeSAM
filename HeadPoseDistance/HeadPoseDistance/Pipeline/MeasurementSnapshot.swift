@@ -81,6 +81,12 @@ struct MeasurementSnapshot {
     var relativeEulerRaw: EulerAngles?       // before sign convention
     var headAngularVelocityDegPerSec: Double?
 
+    /// Where each eye must point, in head coordinates, to hold the fixation
+    /// dot — derived from the head pose and the known dot position, not
+    /// estimated. Nil when the pose is unusable. See `EyeInHeadGeometry`.
+    var leftEyeInHead: EyeInHeadGeometry.Angles?
+    var rightEyeInHead: EyeInHeadGeometry.Angles?
+
     // MARK: Debug transforms / quaternions
     var worldFromCamera: simd_float4x4?
     var worldFromFace: simd_float4x4?

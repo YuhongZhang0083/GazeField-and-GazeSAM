@@ -13,7 +13,7 @@ struct DeviceCheckView: View {
                 .font(.system(size: 56))
                 .foregroundStyle(.tint)
 
-            Text("HeadPoseDistance")
+            Text("GazeField")
                 .font(.largeTitle.bold())
             Text("Head distance & orientation measurement — Phase 1")
                 .font(.subheadline)

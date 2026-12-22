@@ -1,0 +1,712 @@
+<title>Gaze marker scoring</title>
+<style>
+  /* Complete light palette on bare :root — every token defined here, so the
+     un-stamped (system) state always resolves. */
+  :root {
+    --ground:      #f7f8fa;
+    --surface:     #ffffff;
+    --surface-sub: #eef1f5;
+    --line:        #d8dee6;
+    --line-soft:   #e7ebf0;
+    --ink:         #22303c;
+    --ink-soft:    #47555f;
+    --muted:       #5b6672;
+    --accent:      #2166ac;
+    --accent-soft: #d1e5f0;
+    --error:       #b2182b;
+    --error-soft:  #fddbc7;
+    --active:      #e08214;
+    --focus:       #2166ac;
+    --shadow:      0 1px 2px rgba(20, 35, 50, .06), 0 8px 24px rgba(20, 35, 50, .05);
+  }
+  /* System dark: only tokens, guarded so an explicit light choice still wins. */
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --ground:      #11161b;
+      --surface:     #191f26;
+      --surface-sub: #212932;
+      --line:        #303a45;
+      --line-soft:   #262f38;
+      --ink:         #e6ecf2;
+      --ink-soft:    #c2ccd6;
+      --muted:       #8b97a4;
+      --accent:      #6fa8d6;
+      --accent-soft: #24384b;
+      --error:       #e2726a;
+      --error-soft:  #4a2a26;
+      --active:      #eda44f;
+      --focus:       #6fa8d6;
+      --shadow:      0 1px 2px rgba(0, 0, 0, .4), 0 8px 24px rgba(0, 0, 0, .3);
+    }
+  }
+  /* Explicit dark choice wins in the other direction. */
+  :root[data-theme="dark"] {
+    --ground:      #11161b;
+    --surface:     #191f26;
+    --surface-sub: #212932;
+    --line:        #303a45;
+    --line-soft:   #262f38;
+    --ink:         #e6ecf2;
+    --ink-soft:    #c2ccd6;
+    --muted:       #8b97a4;
+    --accent:      #6fa8d6;
+    --accent-soft: #24384b;
+    --error:       #e2726a;
+    --error-soft:  #4a2a26;
+    --active:      #eda44f;
+    --focus:       #6fa8d6;
+    --shadow:      0 1px 2px rgba(0, 0, 0, .4), 0 8px 24px rgba(0, 0, 0, .3);
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    background: var(--ground);
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .mono, input, td, th, .val {
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  header {
+    display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 18px;
+    padding: 16px 22px; border-bottom: 1px solid var(--line);
+    background: var(--surface);
+  }
+  h1 { font-size: 15px; font-weight: 600; margin: 0; letter-spacing: -.01em; }
+  .sub { color: var(--muted); font-size: 13px; margin: 0; }
+  .spacer { flex: 1 1 auto; }
+
+  main {
+    display: grid; grid-template-columns: minmax(0, 1fr) 340px;
+    gap: 22px; padding: 22px; align-items: start;
+    max-width: 1400px; margin: 0 auto;
+  }
+  @media (max-width: 900px) { main { grid-template-columns: minmax(0, 1fr); } }
+
+  /* ---- field ---- */
+  .stage {
+    background: var(--surface); border: 1px solid var(--line);
+    border-radius: 4px; padding: 14px; box-shadow: var(--shadow);
+  }
+  .field-wrap { position: relative; width: 100%; aspect-ratio: 1 / 1; }
+  svg.field {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    cursor: crosshair; touch-action: none; display: block;
+    background: var(--surface);
+  }
+  svg.field:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+  #bg { position: absolute; inset: 0; width: 100%; height: 100%;
+        object-fit: fill; pointer-events: none; display: none; border-radius: 2px; }
+
+  .hint {
+    display: flex; justify-content: space-between; gap: 12px;
+    margin-top: 10px; color: var(--muted); font-size: 12.5px;
+  }
+  kbd {
+    font-family: ui-monospace, Menlo, monospace; font-size: 11.5px;
+    background: var(--surface-sub); border: 1px solid var(--line);
+    border-bottom-width: 2px; border-radius: 3px; padding: 1px 5px; color: var(--ink-soft);
+  }
+
+  /* ---- rail ---- */
+  .rail { display: flex; flex-direction: column; gap: 14px; }
+  .panel {
+    background: var(--surface); border: 1px solid var(--line);
+    border-radius: 4px; box-shadow: var(--shadow);
+  }
+  .panel > h2 {
+    font-size: 11px; font-weight: 600; letter-spacing: .09em; text-transform: uppercase;
+    color: var(--muted); margin: 0; padding: 11px 14px 0;
+  }
+  .panel > .body { padding: 12px 14px 14px; display: flex; flex-direction: column; gap: 10px; }
+
+  .row { display: grid; grid-template-columns: 1fr 92px; align-items: center; gap: 10px; }
+  .row label { color: var(--ink-soft); font-size: 13px; }
+  input[type="number"], input[type="text"] {
+    width: 100%; padding: 5px 8px; font-size: 13px;
+    background: var(--ground); color: var(--ink);
+    border: 1px solid var(--line); border-radius: 3px; text-align: right;
+  }
+  input:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; border-color: var(--focus); }
+
+  .seg { display: flex; border: 1px solid var(--line); border-radius: 3px; overflow: hidden; }
+  .seg button {
+    flex: 1; padding: 6px 4px; font: inherit; font-size: 12.5px;
+    background: var(--surface); color: var(--ink-soft);
+    border: 0; border-right: 1px solid var(--line); cursor: pointer;
+  }
+  .seg button:last-child { border-right: 0; }
+  .seg button[aria-pressed="true"] { background: var(--accent); color: #fff; font-weight: 600; }
+  .seg button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+
+  .btn {
+    padding: 7px 10px; font: inherit; font-size: 13px; cursor: pointer;
+    background: var(--surface); color: var(--ink);
+    border: 1px solid var(--line); border-radius: 3px;
+  }
+  .btn:hover { background: var(--surface-sub); }
+  .btn:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  .btn.primary:hover { filter: brightness(1.08); }
+  .btn.danger { color: var(--error); }
+  .btn.armed { background: var(--error); border-color: var(--error); color: #fff; font-weight: 600; }
+  .btn:disabled { opacity: .42; cursor: not-allowed; }
+  .btn:disabled:hover { background: var(--surface); }
+  .btn-row { display: flex; gap: 8px; }
+  .btn-row .btn { flex: 1; }
+
+  /* ---- readout ---- */
+  .big { display: flex; gap: 18px; }
+  .stat { flex: 1; }
+  .stat .k {
+    font-size: 10.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted);
+  }
+  .stat .v { font-size: 23px; font-weight: 600; letter-spacing: -.02em;
+             font-family: ui-monospace, Menlo, monospace; font-variant-numeric: tabular-nums; }
+  .stat .u { font-size: 12px; color: var(--muted); font-weight: 400; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { padding: 4px 5px; text-align: right; border-bottom: 1px solid var(--line-soft); }
+  th { color: var(--muted); font-weight: 600; font-size: 10.5px;
+       letter-spacing: .05em; text-transform: uppercase; }
+  th:first-child, td:first-child { text-align: left; }
+  tbody tr.empty td { color: var(--muted); }
+  .scroll { overflow-x: auto; }
+
+  .swatch { display: inline-block; width: 9px; height: 9px; border-radius: 50%;
+            vertical-align: middle; margin-right: 6px; }
+  .legend { display: flex; gap: 14px; color: var(--muted); font-size: 12px; flex-wrap: wrap; }
+
+  .note { color: var(--muted); font-size: 12px; line-height: 1.45; margin: 0; }
+  .file { font-size: 12.5px; color: var(--ink-soft); }
+  input[type="file"] { font-size: 12px; max-width: 100%; }
+  textarea {
+    width: 100%; resize: vertical; padding: 7px 8px; font-size: 11px; line-height: 1.35;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    background: var(--ground); color: var(--ink);
+    border: 1px solid var(--line); border-radius: 3px; white-space: pre;
+  }
+  textarea:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+  input[type="range"] { width: 100%; }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { animation: none !important; transition: none !important; }
+  }
+  @keyframes pulse { 0%, 100% { opacity: .9; r: 46; } 50% { opacity: .35; r: 54; } }
+  .ring-active { animation: pulse 1.9s ease-in-out infinite; }
+</style>
+
+<header>
+  <h1>Gaze marker scoring</h1>
+  <p class="sub">Click where the gaze dot landed. Offsets convert to degrees of visual angle.</p>
+  <span class="spacer"></span>
+  <p class="sub mono" id="counter">0 samples</p>
+</header>
+
+<main>
+  <section class="stage">
+    <div class="field-wrap">
+      <img id="bg" alt="">
+      <svg class="field" id="field" viewBox="0 0 1000 1000" tabindex="0"
+           aria-label="Nine-point marker field. Click to record a gaze position."></svg>
+    </div>
+    <div class="hint">
+      <span><kbd>1</kbd>–<kbd>9</kbd> pick target · <kbd>Backspace</kbd> undo · <kbd>E</kbd> export</span>
+      <span class="legend">
+        <span><span class="swatch" style="background:var(--accent)"></span>target</span>
+        <span><span class="swatch" style="background:var(--error)"></span>recorded gaze</span>
+      </span>
+    </div>
+  </section>
+
+  <aside class="rail">
+    <div class="panel">
+      <h2>Result</h2>
+      <div class="body">
+        <div class="big">
+          <div class="stat">
+            <div class="k">Accuracy</div>
+            <div class="v" id="accuracy">—<span class="u">°</span></div>
+          </div>
+          <div class="stat">
+            <div class="k">Precision</div>
+            <div class="v" id="precision">—<span class="u">°</span></div>
+          </div>
+        </div>
+        <p class="note">Accuracy is the mean angular offset from target. Precision is the
+          RMS scatter of repeats about their own centroid.</p>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>Per target</h2>
+      <div class="body">
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr><th>Target</th><th>n</th><th>dx°</th><th>dy°</th><th>err°</th></tr>
+            </thead>
+            <tbody id="tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>Geometry</h2>
+      <div class="body">
+        <div class="row">
+          <label for="fieldmm">Field width (mm)</label>
+          <input id="fieldmm" type="number" value="200" min="10" step="1">
+        </div>
+        <div class="row">
+          <label for="distmm">Viewing distance (mm)</label>
+          <input id="distmm" type="number" value="400" min="50" step="5">
+        </div>
+        <p class="note">Measure the square's printed or on-screen width and the eye-to-marker
+          distance. Angles are the true ray-to-ray angle, so eccentric targets stay correct.</p>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>Click mode</h2>
+      <div class="body">
+        <div class="seg" role="group" aria-label="Click mode">
+          <button id="mode-seq" aria-pressed="true">Sequential</button>
+          <button id="mode-near" aria-pressed="false">Nearest target</button>
+        </div>
+        <p class="note" id="modenote">Records against the highlighted target, then advances.</p>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>Trace over an image</h2>
+      <div class="body">
+        <input id="imgfile" type="file" accept="image/*" class="file">
+        <div class="row">
+          <label for="imgop">Opacity</label>
+          <input id="imgop" type="range" min="0" max="100" value="55">
+        </div>
+        <p class="note">Load a screenshot of the gaze overlay and align its marker square to
+          the field, then click each dot.</p>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>Data</h2>
+      <div class="body">
+        <div class="btn-row">
+          <button class="btn" id="undo">Undo</button>
+          <button class="btn primary" id="export">Export CSV</button>
+        </div>
+        <button class="btn" id="showcsv">Show CSV text</button>
+        <button class="btn danger" id="clear">Clear all samples</button>
+        <p class="note" id="status" aria-live="polite">No samples yet.</p>
+        <div id="csvbox" hidden>
+          <textarea id="csvtext" readonly rows="7" spellcheck="false"
+                    aria-label="CSV text for copying"></textarea>
+          <div class="btn-row" style="margin-top:8px">
+            <button class="btn" id="copycsv">Copy to clipboard</button>
+            <button class="btn" id="hidecsv">Hide</button>
+          </div>
+          <p class="note">Use this if the download is blocked — some embedded
+            viewers do not allow file downloads. Paste it into a
+            <span class="mono">.csv</span> file.</p>
+        </div>
+      </div>
+    </div>
+  </aside>
+</main>
+
+<script>
+(function () {
+  "use strict";
+
+  var SVG_NS = "http://www.w3.org/2000/svg";
+  var VIEW = 1000;
+  // Marker centres, matching the printed test card: a 3x3 grid inset from the
+  // border. Kept in viewBox units so everything downstream is resolution-free.
+  var POS = [180, 500, 820];
+  var TARGETS = [];
+  for (var r = 0; r < 3; r++) {
+    for (var c = 0; c < 3; c++) {
+      TARGETS.push({ i: r * 3 + c, row: r, col: c, x: POS[c], y: POS[r],
+                     name: "R" + (r + 1) + "C" + (c + 1) });
+    }
+  }
+
+  var STORE = "gaze-marker-samples-v1";
+  var samples = [];
+  var current = 0;
+  var mode = "seq";
+
+  var field = document.getElementById("field");
+  var tbody = document.getElementById("tbody");
+  var bg = document.getElementById("bg");
+
+  function num(id) { return parseFloat(document.getElementById(id).value) || 0; }
+
+  /* ---- geometry -------------------------------------------------------- */
+  // Angle between the ray to the target and the ray to the gaze point, with the
+  // eye on the field's centre normal. atan(offset/distance) would only be right
+  // for a target dead centre; this stays exact out at the corners.
+  function angles(t, g) {
+    var mmPerUnit = num("fieldmm") / VIEW;
+    var d = num("distmm");
+    if (!d) return { dx: 0, dy: 0, err: 0 };
+    var tv = [(t.x - VIEW / 2) * mmPerUnit, (t.y - VIEW / 2) * mmPerUnit, -d];
+    var gv = [(g.x - VIEW / 2) * mmPerUnit, (g.y - VIEW / 2) * mmPerUnit, -d];
+    var deg = 180 / Math.PI;
+    // Signed components: horizontal and vertical angle each measured on its own
+    // plane, so dx and dy stay independently readable.
+    var dx = (Math.atan2(gv[0], d) - Math.atan2(tv[0], d)) * deg;
+    var dy = (Math.atan2(gv[1], d) - Math.atan2(tv[1], d)) * deg;
+    var dot = tv[0] * gv[0] + tv[1] * gv[1] + tv[2] * gv[2];
+    var nt = Math.hypot(tv[0], tv[1], tv[2]);
+    var ng = Math.hypot(gv[0], gv[1], gv[2]);
+    var err = Math.acos(Math.max(-1, Math.min(1, dot / (nt * ng)))) * deg;
+    return { dx: dx, dy: dy, err: err };
+  }
+
+  function fmt(v, n) {
+    if (v === null || v === undefined || isNaN(v)) return "—";
+    return (v >= 0 ? "" : "") + v.toFixed(n === undefined ? 2 : n);
+  }
+
+  /* ---- drawing --------------------------------------------------------- */
+  function el(name, attrs) {
+    var n = document.createElementNS(SVG_NS, name);
+    for (var k in attrs) n.setAttribute(k, attrs[k]);
+    return n;
+  }
+
+  function draw() {
+    while (field.firstChild) field.removeChild(field.firstChild);
+
+    field.appendChild(el("rect", {
+      x: 6, y: 6, width: VIEW - 12, height: VIEW - 12,
+      fill: "none", stroke: "var(--line)", "stroke-width": 3
+    }));
+
+    // Vectors first, so markers and dots sit above them.
+    samples.forEach(function (s) {
+      var t = TARGETS[s.target];
+      field.appendChild(el("line", {
+        x1: t.x, y1: t.y, x2: s.x, y2: s.y,
+        stroke: "var(--error)", "stroke-width": 1.4, opacity: .45
+      }));
+    });
+
+    TARGETS.forEach(function (t) {
+      var active = (mode === "seq" && t.i === current);
+      if (active) {
+        var ring = el("circle", { cx: t.x, cy: t.y, r: 46, fill: "none",
+          stroke: "var(--active)", "stroke-width": 3 });
+        ring.setAttribute("class", "ring-active");
+        field.appendChild(ring);
+      }
+      // The printed marker: heavy outer ring, clear gap, solid centre dot.
+      field.appendChild(el("circle", { cx: t.x, cy: t.y, r: 26, fill: "none",
+        stroke: "var(--accent)", "stroke-width": 7 }));
+      field.appendChild(el("circle", { cx: t.x, cy: t.y, r: 9,
+        fill: "var(--accent)" }));
+      var lab = el("text", { x: t.x, y: t.y - 44, "text-anchor": "middle",
+        "font-size": 26, fill: active ? "var(--active)" : "var(--muted)",
+        "font-family": "ui-monospace, Menlo, monospace" });
+      lab.textContent = t.i + 1;
+      field.appendChild(lab);
+    });
+
+    samples.forEach(function (s) {
+      field.appendChild(el("circle", { cx: s.x, cy: s.y, r: 8,
+        fill: "var(--error)", stroke: "var(--surface)", "stroke-width": 2 }));
+    });
+  }
+
+  /* ---- stats ----------------------------------------------------------- */
+  function stats() {
+    var rows = TARGETS.map(function (t) {
+      var mine = samples.filter(function (s) { return s.target === t.i; });
+      if (!mine.length) return { t: t, n: 0 };
+      var a = mine.map(function (s) { return angles(t, s); });
+      var mx = a.reduce(function (p, v) { return p + v.dx; }, 0) / a.length;
+      var my = a.reduce(function (p, v) { return p + v.dy; }, 0) / a.length;
+      var me = a.reduce(function (p, v) { return p + v.err; }, 0) / a.length;
+      // Precision: scatter about this target's own centroid, not about the
+      // target — an offset but repeatable estimate is precise, just inaccurate.
+      var sc = Math.sqrt(a.reduce(function (p, v) {
+        return p + (v.dx - mx) * (v.dx - mx) + (v.dy - my) * (v.dy - my);
+      }, 0) / a.length);
+      return { t: t, n: a.length, dx: mx, dy: my, err: me, prec: sc };
+    });
+
+    tbody.innerHTML = "";
+    rows.forEach(function (r) {
+      var tr = document.createElement("tr");
+      if (!r.n) tr.className = "empty";
+      tr.innerHTML = "<td>" + (r.t.i + 1) + " &nbsp;<span style='color:var(--muted)'>" +
+        r.t.name + "</span></td><td>" + (r.n || "—") + "</td><td>" +
+        (r.n ? fmt(r.dx) : "—") + "</td><td>" + (r.n ? fmt(r.dy) : "—") +
+        "</td><td>" + (r.n ? fmt(r.err) : "—") + "</td>";
+      tbody.appendChild(tr);
+    });
+
+    var used = rows.filter(function (r) { return r.n; });
+    var acc = used.length
+      ? used.reduce(function (p, r) { return p + r.err; }, 0) / used.length : null;
+    // Pooled precision over targets that actually have repeats.
+    var rep = used.filter(function (r) { return r.n > 1; });
+    var pre = rep.length
+      ? Math.sqrt(rep.reduce(function (p, r) { return p + r.prec * r.prec; }, 0) / rep.length)
+      : null;
+
+    document.getElementById("accuracy").innerHTML =
+      (acc === null ? "—" : fmt(acc)) + "<span class='u'>°</span>";
+    document.getElementById("precision").innerHTML =
+      (pre === null ? "—" : fmt(pre)) + "<span class='u'>°</span>";
+    document.getElementById("counter").textContent =
+      samples.length + (samples.length === 1 ? " sample" : " samples");
+  }
+
+  function render() { draw(); stats(); buttons(); save(); }
+
+  /* A no-op button that still looks live is indistinguishable from a broken
+     one, so the three data controls go disabled the moment there is nothing
+     for them to act on. */
+  function buttons() {
+    var empty = samples.length === 0;
+    ["undo", "export", "clear", "showcsv"].forEach(function (id) {
+      document.getElementById(id).disabled = empty;
+    });
+    if (empty) { disarm(); document.getElementById("csvbox").hidden = true; }
+  }
+
+  var statusTimer = null;
+  function idleStatus() {
+    return samples.length
+      ? samples.length + (samples.length === 1 ? " sample" : " samples") + " held" + storageNote
+      : "No samples yet.";
+  }
+  function status(msg, sticky) {
+    var el = document.getElementById("status");
+    clearTimeout(statusTimer);
+    el.textContent = msg || idleStatus();
+    if (msg && !sticky) {
+      statusTimer = setTimeout(function () { el.textContent = idleStatus(); }, 2600);
+    }
+  }
+
+  /* ---- persistence ----------------------------------------------------- */
+  var storageOK = (function () {
+    try {
+      localStorage.setItem(STORE + "-probe", "1");
+      localStorage.removeItem(STORE + "-probe");
+      return true;
+    } catch (e) { return false; }
+  })();
+  var storageNote = storageOK ? " in this browser."
+                              : ". Storage is blocked here — export before closing.";
+
+  function save() {
+    if (!storageOK) return;
+    try { localStorage.setItem(STORE, JSON.stringify(samples)); } catch (e) {}
+  }
+  function load() {
+    if (!storageOK) return;
+    try {
+      var raw = localStorage.getItem(STORE);
+      if (raw) samples = JSON.parse(raw) || [];
+    } catch (e) { samples = []; }
+  }
+
+  /* ---- input ----------------------------------------------------------- */
+  function toView(evt) {
+    var r = field.getBoundingClientRect();
+    return {
+      x: (evt.clientX - r.left) / r.width * VIEW,
+      y: (evt.clientY - r.top) / r.height * VIEW
+    };
+  }
+
+  function nearest(p) {
+    var best = 0, bd = Infinity;
+    TARGETS.forEach(function (t) {
+      var d = (t.x - p.x) * (t.x - p.x) + (t.y - p.y) * (t.y - p.y);
+      if (d < bd) { bd = d; best = t.i; }
+    });
+    return best;
+  }
+
+  field.addEventListener("click", function (evt) {
+    var p = toView(evt);
+    if (p.x < 0 || p.y < 0 || p.x > VIEW || p.y > VIEW) return;
+    var target = (mode === "seq") ? current : nearest(p);
+    samples.push({ target: target, x: p.x, y: p.y, t: Date.now() });
+    if (mode === "seq") current = (current + 1) % 9;
+    render();
+  });
+
+  document.addEventListener("keydown", function (e) {
+    if (/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName)) return;
+    if (e.key >= "1" && e.key <= "9") { current = +e.key - 1; render(); }
+    else if (e.key === "Backspace") { e.preventDefault(); undo(); }
+    else if (e.key.toLowerCase() === "e") { exportCsv(); }
+  });
+
+  function undo() {
+    if (!samples.length) return;
+    var last = samples.pop();
+    if (mode === "seq") current = last.target;
+    render();
+    status("Removed the sample on target " + (last.target + 1) + ".");
+  }
+
+  function setMode(m) {
+    mode = m;
+    document.getElementById("mode-seq").setAttribute("aria-pressed", String(m === "seq"));
+    document.getElementById("mode-near").setAttribute("aria-pressed", String(m === "near"));
+    document.getElementById("modenote").textContent = (m === "seq")
+      ? "Records against the highlighted target, then advances."
+      : "Each click is assigned to whichever target is closest.";
+    render();
+  }
+
+  function buildCsv() {
+    var fieldmm = num("fieldmm"), distmm = num("distmm");
+    var head = ["sample", "target", "target_label", "target_row", "target_col",
+      "target_x_norm", "target_y_norm", "gaze_x_norm", "gaze_y_norm",
+      "dx_mm", "dy_mm", "dx_deg", "dy_deg", "error_deg",
+      "field_width_mm", "viewing_distance_mm", "recorded_utc"];
+    var lines = [head.join(",")];
+    samples.forEach(function (s, i) {
+      var t = TARGETS[s.target];
+      var a = angles(t, s);
+      var mm = fieldmm / VIEW;
+      lines.push([
+        i + 1, t.i + 1, t.name, t.row + 1, t.col + 1,
+        (t.x / VIEW).toFixed(6), (t.y / VIEW).toFixed(6),
+        (s.x / VIEW).toFixed(6), (s.y / VIEW).toFixed(6),
+        ((s.x - t.x) * mm).toFixed(3), ((s.y - t.y) * mm).toFixed(3),
+        a.dx.toFixed(4), a.dy.toFixed(4), a.err.toFixed(4),
+        fieldmm, distmm, new Date(s.t).toISOString()
+      ].join(","));
+    });
+    return lines.join("\n") + "\n";
+  }
+
+  function filename() {
+    return "gaze_markers_" + new Date().toISOString().slice(0, 19)
+      .replace(/[:T]/g, "-") + ".csv";
+  }
+
+  /* A sandboxed frame without `allow-downloads` swallows the click on a
+     download link: no file, no error. There is no way to feel that from here,
+     so the text fallback is offered up front rather than as a recovery step. */
+  function exportCsv() {
+    if (!samples.length) return;
+    var name = filename();
+    try {
+      var url = URL.createObjectURL(new Blob([buildCsv()], { type: "text/csv" }));
+      var a = document.createElement("a");
+      a.href = url; a.download = name; a.rel = "noopener";
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+    } catch (e) { showCsv(); return; }
+    status("Saved " + samples.length + " rows as " + name +
+           ". No file? Use Show CSV text.", true);
+  }
+
+  function showCsv() {
+    if (!samples.length) return;
+    document.getElementById("csvtext").value = buildCsv();
+    document.getElementById("csvbox").hidden = false;
+    document.getElementById("csvtext").focus();
+    document.getElementById("csvtext").select();
+    status("Select all and copy, then save as " + filename(), true);
+  }
+
+  document.getElementById("undo").addEventListener("click", undo);
+  document.getElementById("export").addEventListener("click", exportCsv);
+  document.getElementById("showcsv").addEventListener("click", showCsv);
+  document.getElementById("hidecsv").addEventListener("click", function () {
+    document.getElementById("csvbox").hidden = true;
+    status("");
+  });
+  document.getElementById("copycsv").addEventListener("click", function () {
+    var ta = document.getElementById("csvtext");
+    ta.focus(); ta.select();
+    var ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    if (ok) {
+      status("Copied " + samples.length + " rows to the clipboard.");
+    } else if (navigator.clipboard) {
+      navigator.clipboard.writeText(ta.value).then(function () {
+        status("Copied " + samples.length + " rows to the clipboard.");
+      }, function () {
+        status("Copy blocked. The text is selected — press Cmd/Ctrl+C.", true);
+      });
+    } else {
+      status("Copy blocked. The text is selected — press Cmd/Ctrl+C.", true);
+    }
+  });
+  /* Clear arms on the first click and fires on the second.
+     `confirm()` cannot be used: a sandboxed iframe without `allow-modals`
+     ignores it and returns false, so the dialog never appears and the clear
+     never runs — the button looks dead. This asks in the page instead, which
+     works everywhere and keeps the confirmation where the eye already is. */
+  var armed = false, armTimer = null;
+  var clearBtn = document.getElementById("clear");
+
+  function disarm() {
+    armed = false;
+    clearTimeout(armTimer);
+    clearBtn.classList.remove("armed");
+    clearBtn.textContent = "Clear all samples";
+  }
+
+  clearBtn.addEventListener("click", function () {
+    if (!samples.length) return;
+    if (!armed) {
+      armed = true;
+      clearBtn.classList.add("armed");
+      clearBtn.textContent = "Click again to delete " + samples.length;
+      status("This cannot be undone. Export first if you need the data.", true);
+      armTimer = setTimeout(function () { disarm(); status(""); }, 5000);
+      return;
+    }
+    var n = samples.length;
+    samples = []; current = 0;
+    disarm();
+    render();
+    status("Cleared " + n + (n === 1 ? " sample." : " samples."));
+  });
+  document.getElementById("mode-seq").addEventListener("click", function () { setMode("seq"); });
+  document.getElementById("mode-near").addEventListener("click", function () { setMode("near"); });
+  ["fieldmm", "distmm"].forEach(function (id) {
+    document.getElementById(id).addEventListener("input", stats);
+  });
+
+  document.getElementById("imgfile").addEventListener("change", function (e) {
+    var f = e.target.files && e.target.files[0];
+    if (!f) { bg.style.display = "none"; return; }
+    bg.src = URL.createObjectURL(f);
+    bg.style.display = "block";
+    bg.style.opacity = document.getElementById("imgop").value / 100;
+  });
+  document.getElementById("imgop").addEventListener("input", function (e) {
+    bg.style.opacity = e.target.value / 100;
+  });
+
+  load();
+  render();
+  status("");
+})();
+</script>

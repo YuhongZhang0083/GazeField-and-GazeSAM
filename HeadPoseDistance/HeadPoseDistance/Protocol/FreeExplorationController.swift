@@ -48,6 +48,8 @@ final class FreeExplorationController: ProtocolControlling {
     /// Set for the single frame on which a required cell filled up, so the view
     /// model can fire one haptic tick.
     private var completedCellThisFrame = false
+    /// When a required cell last completed, for the plateau hint.
+    private var lastCellCompletedTime: TimeInterval?
 
     // Distance hysteresis bookkeeping (mirrors the other controllers).
     private var distanceOutsideSince: TimeInterval?
@@ -222,6 +224,16 @@ final class FreeExplorationController: ProtocolControlling {
             return
         }
         completedCellThisFrame = grid.add(yawDegrees: yaw, pitchDegrees: pitch)
+        if completedCellThisFrame { lastCellCompletedTime = input.timestamp }
+    }
+
+    /// True once exploration has run for `coveragePlateauSeconds` without
+    /// completing a required cell. Measured from the start of exploration until
+    /// the first cell lands, so a participant who never gets going is caught too.
+    private func hasPlateaued(at t: TimeInterval) -> Bool {
+        guard state == .exploring, config.coveragePlateauSeconds > 0 else { return false }
+        guard let since = lastCellCompletedTime ?? firstExploreStartTime else { return false }
+        return t - since >= config.coveragePlateauSeconds
     }
 
     // MARK: - Transition recording
@@ -269,7 +281,8 @@ final class FreeExplorationController: ProtocolControlling {
             coveredFraction: grid.coveredFraction,
             currentColumn: cell?.column,
             currentRow: cell?.row,
-            completedCellThisFrame: completedCellThisFrame)
+            completedCellThisFrame: completedCellThisFrame,
+            hasPlateaued: hasPlateaued(at: t))
 
         return ProtocolGuidanceOutput(
             state: state,

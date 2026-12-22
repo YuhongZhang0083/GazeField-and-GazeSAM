@@ -22,7 +22,12 @@ Usage
     # Wi-Fi streaming to a known device IP
     python aria_dual_stream.py --interface wifi --device-ip 192.168.1.42 --record
 
+    # let the iPhone app start/stop recording over the USB cable
+    python aria_dual_stream.py --interface usb --phone-link
+
 Hotkeys (in the preview windows): 'r' toggle recording, ESC / 'q' quit.
+The 'r' hotkey stays live with --phone-link, so the operator can always take
+over at the Mac.
 
 Requirements: projectaria_client_sdk (`import aria.sdk`), opencv-python, numpy.
 The Aria glasses must be paired and streaming-enabled (same as the existing
@@ -43,6 +48,8 @@ import cv2
 import numpy as np
 
 import aria.sdk as aria
+
+from phone_link import DEFAULT_PORT as PHONE_LINK_PORT, PhoneLink
 
 
 # --------------------------------------------------------------------------- #
@@ -306,23 +313,51 @@ def teardown(device_client, device, streaming_manager, streaming_client):
 # --------------------------------------------------------------------------- #
 # Recording session helpers
 # --------------------------------------------------------------------------- #
-def start_recording(base_out: str):
+def start_recording(base_out: str, phone: dict | None = None):
     session = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_dir = os.path.join(base_out, session)
     os.makedirs(out_dir, exist_ok=True)
     rgb_rec = StreamRecorder("rgb", out_dir, nominal_fps=30.0)
     eye_rec = StreamRecorder("eye", out_dir, nominal_fps=30.0)
     # A small manifest to make later iPhone<->Aria alignment explicit.
+    manifest = {
+        "session": session,
+        "started_host_unix_s": time.time(),
+        "note": "Aria dual-stream capture. Align with iPhone HeadPoseDistance "
+                "export via capture_timestamp_ns / host clock.",
+    }
+    if phone is not None:
+        # Started from the phone: record which iPhone session this pairs with
+        # and how far apart the two clocks were, so alignment needs no guessing.
+        manifest["phone"] = phone
+        manifest["note"] = (
+            "Aria dual-stream capture, started by the iPhone app over USB. "
+            "Pairs with the HeadPoseDistance export whose sessionID matches "
+            "phone.session_id; phone.clock_offset_s converts phone time to "
+            "host time (host = phone + offset).")
     with open(os.path.join(out_dir, "session.json"), "w") as f:
         import json
-        json.dump({
-            "session": session,
-            "started_host_unix_s": time.time(),
-            "note": "Aria dual-stream capture. Align with iPhone HeadPoseDistance "
-                    "export via capture_timestamp_ns / host clock.",
-        }, f, indent=2)
+        json.dump(manifest, f, indent=2)
     print(f"[REC] recording -> {out_dir}")
     return out_dir, rgb_rec, eye_rec
+
+
+def write_phone_samples(out_dir, samples: list, metadata: dict) -> str | None:
+    """
+    Save the head poses the phone uploaded, in the shape the offline scripts
+    read (`gaze_labels.py` takes this file directly).
+
+    Written next to the eye video so a session directory is self-contained:
+    no manual export or AirDrop step stands between a recording and the gaze
+    field built from it.
+    """
+    if not out_dir or not samples:
+        return None
+    import json
+    path = os.path.join(out_dir, "phone_samples.json")
+    with open(path, "w") as f:
+        json.dump({"metadata": metadata, "samples": samples}, f)
+    return path
 
 
 def stop_recording(out_dir, rgb_rec, eye_rec):
@@ -345,16 +380,126 @@ def main():
     ap.add_argument("--record", action="store_true", help="Start recording immediately.")
     ap.add_argument("--outdir", default=os.path.join(os.path.dirname(__file__), "captures"))
     ap.add_argument("--no-display", action="store_true", help="Record only, no preview windows.")
+    ap.add_argument("--phone-link", action="store_true",
+                    help="Let the iPhone HeadPoseDistance app start/stop recording "
+                         "over the USB-C cable (via usbmuxd). The 'r' hotkey stays live.")
+    ap.add_argument("--phone-port", type=int, default=PHONE_LINK_PORT,
+                    help="TCP port the iPhone app listens on.")
+    ap.add_argument("--phone-link-grace", type=float, default=10.0,
+                    help="Seconds to keep a phone-started recording alive after the "
+                         "link drops, before stopping it. 0 = stop immediately.")
     args = ap.parse_args()
 
     device_client, device, streaming_manager, streaming_client, observer = connect_and_stream(args)
 
     recording = False
     out_dir = rgb_rec = eye_rec = None
-    if args.record:
-        out_dir, rgb_rec, eye_rec = start_recording(args.outdir)
+    # Set while the *phone* owns the current recording, so a dropped cable can
+    # close it out instead of leaving the glasses recording unattended.
+    phone_owned = False
+    link_lost_at = None
+
+    def begin(phone: dict | None = None):
+        nonlocal recording, out_dir, rgb_rec, eye_rec, phone_owned, link_lost_at
+        out_dir, rgb_rec, eye_rec = start_recording(args.outdir, phone=phone)
         observer.set_recorders(rgb_rec, eye_rec)
         recording = True
+        phone_owned = phone is not None
+        link_lost_at = None
+        return out_dir
+
+    def end():
+        nonlocal recording, phone_owned, link_lost_at
+        observer.set_recorders(None, None)
+        stop_recording(out_dir, rgb_rec, eye_rec)
+        recording = False
+        phone_owned = False
+        link_lost_at = None
+
+    if args.record:
+        begin()
+
+    # Head-pose samples the phone uploads at the end of a session. Written into
+    # the capture directory so the offline gaze-field scripts find them there,
+    # with no manual export step.
+    pending_samples: list = []
+    pending_metadata: dict = {}
+    last_session_dir = None
+
+    link = None
+    if args.phone_link:
+        link = PhoneLink(port=args.phone_port,
+                         on_state_change=lambda up: print(
+                             f"[link] iPhone {'connected' if up else 'disconnected'}"))
+        link.start()
+        print(f"[link] waiting for the iPhone app on USB port {args.phone_port} "
+              "(open the app and keep it in the foreground)")
+
+    def service_phone_commands():
+        """Execute queued phone commands. Main thread only — touches the SDK."""
+        # last_session_dir is assigned in the stop_session branch below, which
+        # without this makes it local to the whole function — so the samples
+        # branch reads it before assignment and raises UnboundLocalError.
+        nonlocal recording, last_session_dir
+        for cmd in link.poll():
+            kind = cmd.get("type")
+            if kind == "start_session":
+                if recording:
+                    link.reply(cmd, False, error="already recording")
+                    continue
+                session_dir = begin(phone={
+                    "session_id": cmd.get("id"),
+                    "recording_mode": cmd.get("mode"),
+                    "started_phone_unix_s": cmd.get("phone_unix_s"),
+                    "clock_offset_s": cmd.get("clock_offset_s"),
+                    "clock_rtt_s": cmd.get("clock_rtt_s"),
+                    "device_model": cmd.get("device"),
+                })
+                link.reply(cmd, True, aria_session=os.path.basename(session_dir))
+            elif kind == "samples":
+                # Uploaded in chunks after a session stops. Written out on every
+                # chunk so a link that drops mid-upload still leaves usable data
+                # rather than nothing.
+                pending_samples.extend(cmd.get("rows") or [])
+                if cmd.get("metadata"):
+                    pending_metadata.update(cmd["metadata"])
+                target = last_session_dir or out_dir
+                written = write_phone_samples(target, pending_samples,
+                                              pending_metadata)
+                link.reply(cmd, True, received=len(pending_samples),
+                           saved=os.path.basename(written) if written else None)
+            elif kind == "stop_session":
+                if not recording:
+                    link.reply(cmd, False, error="not recording")
+                    continue
+                finished = os.path.basename(out_dir)
+                last_session_dir = out_dir
+                pending_samples.clear()
+                pending_metadata.clear()
+                end()
+                link.reply(cmd, True, aria_session=finished)
+            elif kind == "hello":
+                link.reply(cmd, True, recording=recording,
+                           streaming=str(streaming_manager.streaming_state))
+            else:
+                link.reply(cmd, False, error=f"unknown command {kind!r}")
+
+    def watch_link_drop():
+        """Close out a phone-owned recording if the cable stays down."""
+        nonlocal link_lost_at
+        if not (recording and phone_owned):
+            return
+        if link.connected:
+            link_lost_at = None
+            return
+        now = time.time()
+        if link_lost_at is None:
+            link_lost_at = now
+            print(f"[link] lost while recording — stopping in "
+                  f"{args.phone_link_grace:.0f} s unless it comes back")
+        elif now - link_lost_at >= args.phone_link_grace:
+            print("[link] still down; closing out the phone-started recording")
+            end()
 
     if not args.no_display:
         cv2.namedWindow("Aria RGB (world)", cv2.WINDOW_NORMAL)
@@ -385,17 +530,27 @@ def main():
                 break
             if key == ord("r"):
                 if recording:
-                    observer.set_recorders(None, None)
-                    stop_recording(out_dir, rgb_rec, eye_rec)
-                    recording = False
+                    end()
                 else:
-                    out_dir, rgb_rec, eye_rec = start_recording(args.outdir)
-                    observer.set_recorders(rgb_rec, eye_rec)
-                    recording = True
+                    begin()
+
+            if link is not None:
+                service_phone_commands()
+                watch_link_drop()
 
             if time.time() - last_report >= 2.0:
+                if link is not None:
+                    link.send({"type": "status", "recording": recording,
+                               "rgb_fps": round(rgb_fps, 1),
+                               "eye_fps": round(eye_fps, 1),
+                               "rgb_frames": rgb_n, "eye_frames": eye_n,
+                               "host_unix_s": time.time()})
+                    link_note = f"  link={'up' if link.connected else 'down'}"
+                else:
+                    link_note = ""
                 print(f"[stream] rgb={rgb_n} ({rgb_fps:.1f} fps)  "
-                      f"eye={eye_n} ({eye_fps:.1f} fps)  recording={recording}")
+                      f"eye={eye_n} ({eye_fps:.1f} fps)  "
+                      f"recording={recording}{link_note}")
                 last_report = time.time()
 
             # Watchdog: streaming started but no frames are being delivered.
@@ -415,9 +570,10 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        if link is not None:
+            link.close()
         if recording:
-            observer.set_recorders(None, None)
-            stop_recording(out_dir, rgb_rec, eye_rec)
+            end()
         if not args.no_display:
             cv2.destroyAllWindows()
         teardown(device_client, device, streaming_manager, streaming_client)

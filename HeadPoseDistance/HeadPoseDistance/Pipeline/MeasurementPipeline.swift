@@ -35,6 +35,9 @@ final class MeasurementPipeline {
     /// mode-agnostic.
     private var guidance: ProtocolControlling?
     private var recordingMode: RecordingMode = .freeExploration
+    /// Aria capture this recording is paired with, when the Mac relay started
+    /// one for us. Nil for a phone-only recording.
+    private var ariaPairing: AriaPairing?
     private var lastGuidanceOutput: ProtocolGuidanceOutput?
     private var recordingStartFrameTime: TimeInterval?
     private var pausedAccumulated: TimeInterval = 0
@@ -103,16 +106,19 @@ final class MeasurementPipeline {
     /// axis, not on the camera axis. Zero until the view has reported its
     /// geometry, which keeps the behaviour identical to the old code path until
     /// real numbers arrive.
-    private var expectedFaceOffset: ExpectedFaceOffset {
+    private var screenGeometry: ScreenGeometry? {
         guard screenScale > 0, screenWidthPoints > 0, dotCenter != .zero else {
-            return .zero
+            return nil
         }
         return ScreenGeometry(widthPoints: screenWidthPoints,
                               scale: screenScale,
                               dotCenterGlobal: dotCenter,
                               cameraCenterYPoints: config.cameraCenterYPoints,
                               cameraCenterXOffsetPoints: config.cameraCenterXOffsetPoints)
-            .expectedFaceOffset
+    }
+
+    private var expectedFaceOffset: ExpectedFaceOffset {
+        screenGeometry?.expectedFaceOffset ?? .zero
     }
 
     func setDebugPreviewEnabled(_ enabled: Bool) {
@@ -140,10 +146,11 @@ final class MeasurementPipeline {
         stage = .capturingNeutral
     }
 
-    func startRecording(mode: RecordingMode) {
+    func startRecording(mode: RecordingMode, pairing: AriaPairing? = nil) {
         guard stage == .neutralReady, neutralPose != nil else { return }
         recorder = SessionRecorder()
         recordingMode = mode
+        ariaPairing = pairing
         switch mode {
         case .eightSpoke:
             guidance = GuidedMovementController(config: config)
@@ -186,6 +193,7 @@ final class MeasurementPipeline {
         recorder = nil
         guidance = nil
         lastGuidanceOutput = nil
+        ariaPairing = nil
         recordingStartFrameTime = nil
         pausedAccumulated = 0
         pauseBeganAt = nil
@@ -591,10 +599,23 @@ final class MeasurementPipeline {
         metadata.screenScale = screenScale
         metadata.dotCenterXPoints = Double(dotCenter.x)
         metadata.dotCenterYPoints = Double(dotCenter.y)
+        if let dot = screenGeometry?.dotInCameraFrame() {
+            metadata.dotCameraFrameXMeters = dot.x
+            metadata.dotCameraFrameYMeters = dot.y
+            metadata.dotCameraFrameZMeters = dot.z
+        }
         metadata.recordingMode = recordingMode.rawValue
         metadata.startedAt = recorder.startedAt
         metadata.cameraBehindScreenOffsetMeters = cameraBehindScreenOffsetMeters
         metadata.screenOffsetCalibrated = screenOffsetCalibrated
+        if let ariaPairing {
+            // Carry the ID the Mac already wrote into its own manifest, so the
+            // two recordings name each other from both sides.
+            metadata.sessionID = ariaPairing.sessionID
+            metadata.ariaSession = ariaPairing.ariaSession
+            metadata.ariaClockOffsetSeconds = ariaPairing.clockOffsetSeconds
+            metadata.ariaClockRTTSeconds = ariaPairing.clockRTTSeconds
+        }
 
         let session = recorder.finish(metadata: metadata,
                                       configuration: config,
@@ -607,6 +628,7 @@ final class MeasurementPipeline {
         self.recordingStartFrameTime = nil
         self.pausedAccumulated = 0
         self.pauseBeganAt = nil
+        self.ariaPairing = nil
         stage = .finished
 
         let cb = onRecordingFinished
@@ -787,6 +809,17 @@ final class MeasurementPipeline {
         s.worldFromCamera = worldFromCamera
         s.worldFromFace = worldFromFace
         s.cameraFromFace = pose?.cameraFromFace
+        // Where the eyes must point to hold the dot. Derived from the pose and
+        // the known dot position -- see EyeInHeadGeometry.
+        if let cameraFromFace = pose?.cameraFromFace,
+           let geometry = screenGeometry {
+            let dot = geometry.dotInCameraFrame()
+            let dotInCamera = SIMD3<Float>(Float(dot.x), Float(dot.y), Float(dot.z))
+            s.leftEyeInHead = EyeInHeadGeometry.angles(
+                cameraFromFace: cameraFromFace, dotInCamera: dotInCamera, side: -1)
+            s.rightEyeInHead = EyeInHeadGeometry.angles(
+                cameraFromFace: cameraFromFace, dotInCamera: dotInCamera, side: +1)
+        }
         s.translation = pose?.translation
         s.rawQuaternion = pose?.rotation
         s.neutralQuaternion = neutralPose?.simdQuaternion

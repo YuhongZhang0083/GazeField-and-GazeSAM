@@ -26,7 +26,11 @@ struct ResultsView: View {
         let id = UUID()
         let time: Double
         let centimeters: Double
+        let series: String
     }
+
+    static let surfaceSeriesName = "TrueDepth surface"
+    static let referenceSeriesName = "Head reference"
 
     var body: some View {
         NavigationStack {
@@ -139,9 +143,13 @@ struct ResultsView: View {
                     Chart(distancePoints) { point in
                         LineMark(x: .value("Time (s)", point.time),
                                  y: .value("Distance (cm)", point.centimeters))
-                            .foregroundStyle(Self.yawColor)
+                            .foregroundStyle(by: .value("Distance", point.series))
                             .lineStyle(StrokeStyle(lineWidth: 2))
                     }
+                    .chartForegroundStyleScale([
+                        Self.surfaceSeriesName: Self.yawColor,
+                        Self.referenceSeriesName: Self.pitchColor
+                    ])
                     .chartXAxisLabel("Time (s)")
                     .frame(height: 150)
                 }
@@ -150,9 +158,11 @@ struct ResultsView: View {
         }
     }
 
+    /// Both series are named in the title when both are present, so the ~7 cm
+    /// gap between them reads as two measurements rather than one that jumps.
     private var distanceTraceTitle: String {
         session.metadata.trueDepthSurfaceAvailable
-            ? "TrueDepth face-surface distance over time (cm)"
+            ? "Distance over time (cm) — nose surface vs head-anchor reference"
             : "Head reference distance over time (cm)"
     }
 
@@ -172,13 +182,43 @@ struct ResultsView: View {
         return points
     }
 
+    /// The two distance series, kept apart on purpose.
+    ///
+    /// They do not measure the same thing: `headReferenceDistanceMeters` is
+    /// the ARKit face-anchor origin, which sits inside the head behind the
+    /// nose bridge, while `trueDepthSurfaceRawMeters` is the depth of the nose
+    /// surface. On real sessions they run ~7 cm apart.
+    ///
+    /// Coalescing them with `??` drew a square wave that read as the head
+    /// lunging back and forth. TrueDepth arrives at 15 Hz against 60 Hz face
+    /// tracking, so three of every four samples have no `capturedDepthData`
+    /// and fell back to the anchor — the trace alternated between the two
+    /// quantities every fourth sample, and the 300-point downsample beat
+    /// against that period and scattered the switches irregularly. Nothing
+    /// was wrong with either measurement; only their superposition.
+    ///
+    /// Each series is downsampled after filtering, so the sparser one keeps
+    /// its own cadence instead of being sampled through the other's.
     private var distancePoints: [DistancePoint] {
-        let samples = downsampled(session.acceptedSamples, target: 300)
-        return samples.compactMap { s in
-            let meters = s.trueDepthSurfaceRawMeters ?? s.headReferenceDistanceMeters
-            guard let meters else { return nil }
-            return DistancePoint(time: s.sessionElapsedSeconds, centimeters: meters * 100)
+        let surface = downsampled(
+            session.acceptedSamples.filter { $0.trueDepthSurfaceRawMeters != nil },
+            target: 300
+        ).compactMap { s -> DistancePoint? in
+            guard let meters = s.trueDepthSurfaceRawMeters else { return nil }
+            return DistancePoint(time: s.sessionElapsedSeconds,
+                                 centimeters: meters * 100,
+                                 series: Self.surfaceSeriesName)
         }
+        let reference = downsampled(
+            session.acceptedSamples.filter { $0.headReferenceDistanceMeters != nil },
+            target: 300
+        ).compactMap { s -> DistancePoint? in
+            guard let meters = s.headReferenceDistanceMeters else { return nil }
+            return DistancePoint(time: s.sessionElapsedSeconds,
+                                 centimeters: meters * 100,
+                                 series: Self.referenceSeriesName)
+        }
+        return surface + reference
     }
 
     private func downsampled(_ samples: [MeasurementSample], target: Int) -> [MeasurementSample] {
