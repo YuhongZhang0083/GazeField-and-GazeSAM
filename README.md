@@ -134,6 +134,12 @@ The INT8 GazeSAM model is loaded from `gazesam/models/` by default. See [`realti
 
 No recordings, eye images, participant data or study results are included. Paths that pointed to the authors' data folders were replaced by relative placeholders (for example `data/P01_16lines/...`), and participant names in file and folder names were replaced by pseudonymous ids. Pass your own files with the command-line options.
 
+## QR code
+
+<img src="media/repo_qr.png" alt="QR code linking to this repository" width="200">
+
+Scan to open this repository. For slides and posters, use [`media/repo_qr.png`](media/repo_qr.png) or the vector version, [`media/repo_qr.svg`](media/repo_qr.svg).
+
 ## Citation
 
 ```bibtex
