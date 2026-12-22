@@ -12,6 +12,77 @@ The code was used with Meta Project Aria (Gen 1) glasses and an iPhone with a Tr
 
 *Phone-guided GazeField generation, 4x speed.* Top left: third-person view (hair blurred); bottom left: Aria eye-tracking cameras; middle: Aria scene (RGB) camera; right: the GazeField phone app. The participant fixates the dot on the phone and slowly turns and tilts the head while the app fills the coverage field. Full recording of three sessions: [`media/phone_guided_generation.mp4`](media/phone_guided_generation.mp4) (4:30, no audio).
 
+## Idea
+
+Most eye trackers on glasses map pupil position to gaze with a regression fitted to a few calibration targets, and that mapping breaks when the glasses move on the face. GazeField builds on three ideas.
+
+**1. Head motion around one dot gives dense gaze labels.** When you keep looking at a fixed dot and turn your head, your eyes rotate the opposite way to stay on the dot. Every eye-camera frame of that motion is a labelled sample: the pupil position, paired with the eye-in-head gaze direction obtained from the head pose that the phone's face tracking measures. A slow outward spiral of head motion covers the field of view, and GazeField stores the samples as a dense, personalized map from pupil position to yaw and pitch (adaptive-kernel regression with a support map), instead of a global polynomial.
+
+![Schematic: GazeField generation](media/idea_gazefield_generation.gif)
+
+*Schematic with synthetic geometry. Left: the head turns and tilts while the eyes stay on the dot. Middle: the infrared eye-camera image; the pupil (green mask, center +) moves, and each frame is labelled with the gaze direction obtained from the head pose. Right: the labelled pupil positions (color = gaze yaw) fill the field, and the dense GazeField is built from them.*
+
+**2. A glasses shift is approximately a translation of the pupil coordinates.** When the glasses slip, the eye camera moves with the frame, so every pupil position moves by about the same offset **t**, and gaze is recovered as **g** ≈ f(**p**′ − **t**). To estimate **t**, the user turns the head left and right and then tilts it up and down while looking at the center of the field of view. The compensatory eye motion traces a roughly cross-shaped pupil trajectory; the offset between its center and the GazeField template center is **t**. The head motion takes about 5–10 s, and the GazeField itself is reused as it is.
+
+![Schematic: in-session realignment](media/idea_realignment.gif)
+
+*Schematic with synthetic geometry. (1) The glasses slip down the nose. (2) The eye cameras sit on the frame, so the eye moves in the eye-camera image (dashed: before the slip), and the gaze estimate (4, red dot) moves off the target. (3) A nod-and-shake with the eyes on one point makes the pupil sweep a cross; its center (red +) against the template center (green ×) gives the shift **t**. Translating the field by **t** brings the estimate back onto the target while the glasses stay where they slipped.*
+
+**3. GazeSAM makes it real time.** Pupil centers at run time come from GazeSAM, a learned pupil segmenter from the Segment Anything family: FastSAM-s fine-tuned on SAM 2 pupil masks, with the backbone selectively quantized to INT8 and the segmentation head kept in FP32. Each pupil center indexes the GazeField by bilinear interpolation, and the two eyes are fused by their support.
+
+The two animations are schematics; [`media/make_idea_animations.py`](media/make_idea_animations.py) regenerates them.
+
+## Pipeline
+
+![GazeField workflow](media/fig_overview.png)
+
+*End-to-end workflow (paper Fig. 1). Left: personalized GazeField generation. The user holds the phone still 30–60 cm away, keeps looking at the red dot and turns only the head; stereo pupil trajectories and 3D head pose are recorded together and turned into the GazeField. Right: in-session realignment. After the glasses shift, a left–right head turn and an up–down head tilt with the eyes on the center give the pupil trajectories whose center (red +) is matched to the template center (green ×).*
+
+```mermaid
+flowchart LR
+    subgraph GEN["1 · Personalized GazeField generation"]
+        direction TB
+        A["iPhone app<br/>fixed dot, TrueDepth head pose"] --> C["Clock-synced head pose<br/>and eye frames"]
+        B["Aria eye cameras<br/>(stereo IR)"] --> C
+        C --> D["SAM 2, video mode<br/>pupil masks → pupil centers"]
+        C --> E["Head pose → eye-in-head<br/>yaw / pitch labels"]
+        D --> F["Adaptive-kernel regression,<br/>smoothing, multi-trial fusion"]
+        E --> F
+        F --> T[("GazeField template<br/>yaw, pitch, support,<br/>template center")]
+    end
+    subgraph RT["2 · Real-time gaze"]
+        direction TB
+        H["Eye frame<br/>640 → 320 px"] --> I["GazeSAM INT8<br/>pupil center"]
+        I --> J["GazeField lookup<br/>bilinear, binocular fusion"]
+        J --> K["Gaze yaw / pitch"]
+    end
+    subgraph RA["3 · In-session realignment"]
+        direction TB
+        M["Head turn left–right,<br/>then tilt up–down,<br/>eyes on one point"] --> N["Trajectory center vs.<br/>template center → t"]
+    end
+    GEN == "template" ==> RT
+    RT -. "glasses shift on the face" .-> RA
+    RA == "translate the field by t" ==> RT
+```
+
+**Laboratory GazeField and GazeSAM.** In the controlled-laboratory study the labels come from screen geometry instead of the phone: the head rests on a chin rest 1 m from a monitor, and the participant follows a dot along 16 radial smooth-pursuit lines. SAM 2 segments the pupils, and several trials are fused into one field.
+
+![Laboratory GazeField generation](media/fig_generation.png)
+
+![Real-time GazeSAM pipeline](media/fig_realtime_gazesam.png)
+
+*Top: laboratory acquisition and GazeField generation (paper Fig. 2). Bottom: GazeSAM training and the real-time lookup, with FP32@640 and INT8@320 pupil masks side by side (paper Fig. 3).*
+
+### Studies
+
+The paper evaluates GazeField with 20 participants in three studies.
+
+| Study | Question | Setup | Code |
+|---|---|---|---|
+| **H1** Controlled-laboratory validity | Does a dense personalized GazeField reach accuracy comparable to or better than polynomial regression, and support continuous gaze tracking? | Chin rest, 1 m monitor, 16 radial smooth-pursuit lines; fixation and smooth-pursuit tests against polynomial regression, Pupil Labs Core and Meta Aria MPS | [`lab_calibration/`](lab_calibration/) |
+| **H2** Phone-based generation | With the laboratory apparatus replaced by a phone, does the GazeField keep laboratory-level accuracy on matched held-out targets and improve over a generic uncalibrated model? | Phone held still at 30–60 cm, head turns around a fixed dot; four head-motion protocols (8-spoke, spiral, Z-horizontal, Z-vertical), labels corrected for parallax and vergence | [`HeadPoseDistance/`](HeadPoseDistance/), [`aria_gaze_capture/`](aria_gaze_capture/), [`analysis/`](analysis/) |
+| **H3** In-session realignment | After the glasses are displaced on the face, does head-motion realignment bring the error back toward the pre-disturbance baseline without reacquiring the GazeField? | Disturbance–realignment pairs with the H2 phone-based apparatus | [`realtime/`](realtime/), [`analysis/`](analysis/) |
+
 ## Repository layout
 
 | Folder | What it contains | Paper |
