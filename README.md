@@ -80,7 +80,20 @@ flowchart LR
 
 ![GazeSAM network architecture](media/gazesam_architecture.png)
 
-GazeSAM keeps the FastSAM-s network (the YOLOv8s-seg architecture, 11.8 M parameters) and fine-tunes it for one class, the pupil. A 320 × 320 eye crop passes through a convolutional backbone that halves the resolution five times, a PAN-FPN neck that fuses the 40², 20² and 10² feature maps, and a decoupled head. At each cell of the three maps (2,100 candidates in all) the head predicts a box, a pupil score and 32 mask coefficients, while a proto branch turns P3 into 32 prototype masks of 80 × 80. For the selected candidate, the pupil mask is the sigmoid of its coefficients times the prototypes, kept inside its box and thresholded at 0.5; the mask centroid is the pupil center that indexes the GazeField. In the released INT8 model every convolution is quantized (static ONNX Runtime post-training quantization, per-channel weights); the prototype upsampling and the mask assembly run in FP32. Each block is a feature map, with height and depth growing with its spatial size and width with its number of channels; arcs are concatenations. The prototypes, coefficients and mask in the figure are outputs of the released INT8 model on a synthetic eye image; [`media/make_gazesam_architecture.py`](media/make_gazesam_architecture.py) redraws it.
+GazeSAM keeps the FastSAM-s network (the YOLOv8s-seg architecture, 11.8 M parameters) and fine-tunes it for one class, the pupil. In the figure each block is a feature map: its height and depth grow with the spatial size (number on the slanted edge) and its width with the number of channels (number below it); arcs are concatenations. The prototypes, coefficients and mask are outputs of the released INT8 model on a synthetic eye image; [`media/make_gazesam_architecture.py`](media/make_gazesam_architecture.py) redraws the figure.
+
+| Block | What it does | Output |
+|---|---|---|
+| Conv | 3×3 convolution with stride 2 on the 320 × 320 eye crop | 160² × 32 |
+| Conv + C2f (three stages) | a stride-2 convolution halves the resolution, then a C2f block refines the features | 80² × 64, 40² × 128 (P3), 20² × 256 (P4) |
+| Conv + C2f + SPPF | as above, then SPPF gathers context over a wider window | 10² × 512 (P5) |
+| up ×2, C2f (top-down, twice) | upsample the coarser map, concatenate it with the backbone map of the same size, fuse with C2f | 20² × 256, then 40² × 128 = **P3 output** |
+| Conv + C2f (bottom-up, twice) | stride-2 convolution, concatenate with the earlier map of the same size, fuse with C2f | 20² × 256 = **P4 output**, 10² × 512 = **P5 output** |
+| Detection head | on each of P3, P4 and P5, three small convolution branches predict for every cell a box (4 sides, each a 16-bin distribution decoded by DFL), a pupil score and 32 mask coefficients | 40² + 20² + 10² = 2,100 candidates × 37 |
+| Proto branch | from P3: 3×3 convolution, ×2 upsampling by a transposed convolution, 3×3 and 1×1 convolutions | 32 prototype masks of 80 × 80 |
+| Mask assembly | for the selected candidate: σ(Σₖ cₖ Pₖ), kept inside its box and thresholded at 0.5; the centroid of the mask is the pupil center | pupil center (x, y) for the GazeField lookup |
+
+C2f splits its channels in two, passes one half through a chain of bottlenecks (two 3×3 convolutions each, with a residual connection in the backbone) and concatenates every intermediate output before a 1×1 convolution. SPPF applies the same 5×5 max-pool three times in a row and concatenates the four maps, which widens the receptive field at little cost. In the released INT8 model every convolution is quantized, including those inside C2f, SPPF and the head (static ONNX Runtime post-training quantization, per-channel weights and per-tensor activations); the upsampling and the mask assembly run in FP32.
 
 ### Studies
 

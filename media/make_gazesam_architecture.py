@@ -32,7 +32,7 @@ plt.rcParams.update({"font.family": "serif", "font.serif": ["cmr10"], "mathtext.
                      "axes.formatter.use_mathtext": True, "font.size": 9, "pdf.fonttype": 42})
 
 # PlotNeuralNet colours
-CONV, CONV2 = "#ffcc66", "#ffaa55"       # convolution, C2f / SPPF band (INT8)
+CONV, CONV2, SPPF = "#ffcc66", "#ffaa55", "#f07f3c"   # convolution, C2f, SPPF (all INT8)
 UP = "#4f86c6"                           # upsampling (FP32)
 DET = "#e8a3a3"                          # detection outputs
 MASKC = "#9b59b6"                        # mask assembly (FP32)
@@ -108,11 +108,13 @@ def box(ax, x, yc, w, h, color, z=3, alpha=0.92):
     return x, y0, x + w + dx, y1 + dy
 
 
-def stage(ax, x, yc, s, c, band=CONV2):
-    """Backbone/neck stage: convolution part and C2f band."""
+def stage(ax, x, yc, s, c, parts=((0.4, CONV), (0.6, CONV2))):
+    """One block of the network: its parts (fraction of width, colour) side by side."""
     h, w = hs(s), wc(c)
-    box(ax, x, yc, 0.4 * w, h, CONV)
-    b = box(ax, x + 0.4 * w, yc, 0.6 * w, h, band)
+    xx = x
+    for frac, col in parts:
+        b = box(ax, xx, yc, frac * w, h, col)
+        xx += frac * w
     return (x, b[1], b[2], b[3]), x + w
 
 
@@ -175,16 +177,25 @@ def main():
         box(ax, x, yc, 0.38, hs(s), UP, alpha=0.85)
         return x + 0.38 + dvec(hs(s))[0]
 
-    for name, c, upsample in (("C1", 32, False), ("C2", 64, False), ("C3", 128, False), ("C4", 256, False),
-                              ("C5", 512, False), ("U4", 256, True), ("U3", 128, True), ("D4", 256, False),
-                              ("D5", 512, False)):
+    CS = ((0.4, CONV), (0.6, CONV2))                 # Conv (stride 2) + C2f
+    layers = (("C1", 32, False, ((1.0, CONV),), "Conv"),
+              ("C2", 64, False, CS, "Conv\n+ C2f"), ("C3", 128, False, CS, "Conv\n+ C2f"),
+              ("C4", 256, False, CS, "Conv\n+ C2f"),
+              ("C5", 512, False, ((0.3, CONV), (0.4, CONV2), (0.3, SPPF)), "Conv + C2f\n+ SPPF"),
+              ("U4", 256, True, ((1.0, CONV2),), "C2f"), ("U3", 128, True, ((1.0, CONV2),), "C2f"),
+              ("D4", 256, False, CS, "Conv\n+ C2f"), ("D5", 512, False, CS, "Conv\n+ C2f"))
+    for name, c, upsample, parts, what in layers:
         arrow(ax, prev, (x - 0.15, yc))
         if upsample:
             xe = up_slab(x, S[name])
+            ax.text(x + 0.6, yc - hs(S[name]) / 2 - 0.4, "up\n$\\times$2", ha="center", va="top", fontsize=7.5,
+                    color=UP, linespacing=0.95)
             arrow(ax, (xe + 0.05, yc), (xe + 0.75, yc), lw=0.6)
             x = xe + 0.9
-        b, fr = stage(ax, x, yc, S[name], c)
+        b, fr = stage(ax, x, yc, S[name], c, parts)
         dims(ax, b, S[name], c, fr)
+        ax.text((b[0] + fr) / 2, b[1] - 1.9, what, ha="center", va="top", fontsize=7.5, color="#555555",
+                linespacing=0.95)
         blocks[name] = (b, fr)
         prev = (b[2] + 0.15, yc)
         x = b[2] + GAP
@@ -203,14 +214,15 @@ def main():
             va="center", fontsize=10)
 
     # ---------------- middle row: detection outputs (box 4, score 1, coefficients 32 per cell)
-    ym = -13.0
+    ym = -16.0
     det = []
     for k, lab in (("U3", "P3"), ("D4", "P4"), ("D5", "P5")):
         b, fr = blocks[k]
         xm = (b[0] + fr) / 2 + 1.3
-        arrow(ax, (xm, b[1] - 1.2), (xm, ym + hs(S[k]) / 2 + 0.2))
-        ax.text(xm + 0.4, (b[1] - 1.2 + ym + hs(S[k]) / 2) / 2, lab, ha="left", va="center", fontsize=8.5,
+        arrow(ax, (xm + 1.0, b[1] - 4.2), (xm + 1.0, ym + hs(S[k]) / 2 + 0.2))
+        ax.text(xm + 1.4, (b[1] - 4.2 + ym + hs(S[k]) / 2) / 2, lab, ha="left", va="center", fontsize=8.5,
                 style="italic")
+        xm += 1.0
         db = box(ax, xm - wc(37) / 2, ym, wc(37), hs(S[k]), DET)
         ax.text(xm, db[1] - 0.4, "37", ha="center", va="top", fontsize=7.5)
         det.append(db)
@@ -235,16 +247,20 @@ def main():
         ax.add_patch(a)
 
     # ---------------- bottom row: proto branch and mask assembly
-    yb = -29.0
+    yb = -32.0
     b3, fr3 = blocks["U3"]
     xs = b3[0] + 0.25
     ax.plot([xs, xs, xs + 1.8], [b3[1] - 0.15, yb, yb], color=INK, lw=0.8, zorder=2)
-    pb, pfr = stage(ax, xs + 2.0, yb, 40, 128, band=CONV)
+    pb, pfr = stage(ax, xs + 2.0, yb, 40, 128, ((1.0, CONV),))
+    ax.text((pb[0] + pfr) / 2, pb[1] - 0.4, "Conv", ha="center", va="top", fontsize=7.5, color="#555555")
     arrow(ax, (pb[2] + 0.15, yb), (pb[2] + 1.3, yb))
     xe = pb[2] + 1.45
     box(ax, xe, yb, 0.38, hs(80), UP, alpha=0.85)
+    ax.text(xe + 0.6, yb - hs(80) / 2 - 0.4, "up $\\times$2\n(transposed\nconv)", ha="center", va="top",
+            fontsize=7.5, color=UP, linespacing=0.95)
     xe2 = xe + 0.38 + dvec(hs(80))[0]
     arrow(ax, (xe2 + 0.05, yb), (xe2 + 1.6, yb))
+
     # prototypes: a stack of planes, four of the 32 shown
     order = np.argsort(-np.abs(coef) * proto.reshape(32, -1).std(1))[:4][::-1]
     px = xe2 + 1.8
@@ -256,7 +272,8 @@ def main():
     dxp, dyp = dvec(hp, 0.75)
     ax.text(px + 2.3 * 3 + dxp / 2 + 0.25, yb - hp / 2 + dyp / 2 - 0.25, "80", ha="center", va="top",
             fontsize=7.5, rotation=np.degrees(np.arctan2(dyp, dxp)), rotation_mode="anchor")
-    ax.text(px + 3.45, yb - hp / 2 - 1.2, "32 prototypes $P_k$", ha="center", va="top", fontsize=8.5)
+    ax.text(px + 0.6, yb - hp / 2 - 1.2, "Conv $\\times$2 $\\to$ 32 prototypes $P_k$", ha="left", va="top",
+            fontsize=8.5)
     # combination node
     nx = cvx + 0.45
     ax.add_patch(Circle((nx, yb), 1.4, fc="white", ec=MASKC, lw=1.0, zorder=3))
@@ -280,20 +297,26 @@ def main():
             fontsize=8.5)
 
     # ---------------- legend
-    lx, ly = 0.5, -24.0
-    items = [(CONV, "convolution (INT8)"), (CONV2, "C2f / SPPF block (INT8)"), (UP, "upsampling (FP32)"),
-             (DET, "detection outputs"), (MASKC, "mask assembly (FP32)")]
+    lx, ly = 0.5, -21.0
+    items = [(CONV, "Conv: 3$\\times$3 convolution, stride 2"),
+             (CONV2, "C2f: bottleneck convolutions, features concatenated"),
+             (SPPF, "SPPF: three 5$\\times$5 max-pools, concatenated"), (UP, "up $\\times$2: 2$\\times$ upsampling"),
+             (DET, "detection outputs at each cell"), (MASKC, "mask assembly")]
     for j, (col, lab) in enumerate(items):
         yy = ly - j * 2.1
         ax.add_patch(Rectangle((lx, yy - 0.55), 1.3, 1.1, fc=col, ec=INK, lw=0.4))
         ax.text(lx + 1.9, yy, lab, ha="left", va="center", fontsize=8.5)
     yy = ly - len(items) * 2.1
     ax.plot([lx, lx + 1.3], [yy, yy], color="#555555", lw=0.75)
-    ax.text(lx + 1.9, yy, "concatenation", ha="left", va="center", fontsize=8.5)
+    ax.text(lx + 1.9, yy, "concatenation (input of the next C2f)", ha="left", va="center", fontsize=8.5)
+    yy -= 2.6
+    ax.text(lx, yy, "INT8: every convolution, also inside C2f and SPPF.\nFP32: upsampling and mask assembly.",
+            ha="left", va="center", fontsize=8.5, linespacing=1.1)
 
     ax.set_xlim(-1.0, mp[2] + 1.5)
-    ax.set_ylim(yy - 3.0, 14.2)
-    w_units, h_units = mp[2] + 2.5, 14.2 - (yy - 3.0)
+    ybot = min(yy - 2.5, mp[1] - 5.0)
+    ax.set_ylim(ybot, 14.2)
+    w_units, h_units = mp[2] + 2.5, 14.2 - ybot
     fig.set_size_inches(12.0, 12.0 * h_units / w_units)
     for ext in ("png", "pdf"):
         fig.savefig(os.path.join(OUT, f"gazesam_architecture.{ext}"), dpi=200, facecolor="white")
