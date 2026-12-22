@@ -6,6 +6,12 @@ GazeField builds a dense, personalized map from pupil position to gaze direction
 
 The code was used with Meta Project Aria (Gen 1) glasses and an iPhone with a TrueDepth camera.
 
+## Demo
+
+![Phone-guided GazeField generation](media/phone_guided_generation.gif)
+
+*Phone-guided GazeField generation, 4x speed.* Top left: third-person view (hair blurred); bottom left: Aria eye-tracking cameras; middle: Aria scene (RGB) camera; right: the GazeField phone app. The participant fixates the dot on the phone and slowly turns and tilts the head while the app fills the coverage field. Full recording of three sessions: [`media/phone_guided_generation.mp4`](media/phone_guided_generation.mp4) (4:30, no audio).
+
 ## Repository layout
 
 | Folder | What it contains | Paper |
