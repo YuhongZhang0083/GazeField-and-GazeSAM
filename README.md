@@ -1,6 +1,9 @@
 # GazeField and GazeSAM
 
-Code for the CHI 2027 paper **GazeField: Fast In-Session Eye-Tracking Realignment for AI Glasses via Natural Head Motion and a Personalized Gaze Template**.
+[![arXiv](https://img.shields.io/badge/arXiv-2612.34119-b31b1b.svg)](https://arxiv.org/abs/2612.34119)
+[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
+
+Code for the CHI 2027 paper **GazeField: Fast In-Session Eye-Tracking Realignment for AI Glasses via Natural Head Motion and a Personalized Gaze Template** ([arXiv:2612.34119](https://arxiv.org/abs/2612.34119)).
 
 GazeField builds a dense, personalized map from pupil position to gaze direction for eye-tracking glasses. The user fixates one dot on a phone and slowly turns and tilts the head; the phone's face tracking supplies the head-pose labels. When the glasses later shift on the face, a brief nod-and-shake head motion estimates a translation of the map and realigns it, without repeating a multi-target calibration. GazeSAM is the quantized pupil segmenter that runs on the eye-camera stream in real time.
 
@@ -142,9 +145,15 @@ No recordings, eye images, participant data or study results are included. Paths
   year      = {2027},
   publisher = {ACM},
   address   = {New York, NY, USA},
-  location  = {Pittsburgh, PA, USA}
+  location  = {Pittsburgh, PA, USA},
+  eprint        = {2612.34119},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.HC},
+  url           = {https://arxiv.org/abs/2612.34119}
 }
 ```
+
+The preprint is available on arXiv: [arXiv:2612.34119](https://arxiv.org/abs/2612.34119).
 
 ## Third-party components
 
