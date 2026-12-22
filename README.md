@@ -76,6 +76,12 @@ flowchart LR
 
 *Top: laboratory acquisition and GazeField generation (paper Fig. 2). Bottom: GazeSAM training and the real-time lookup, with FP32@640 and INT8@320 pupil masks side by side (paper Fig. 3).*
 
+### GazeSAM network
+
+![GazeSAM network architecture](media/gazesam_architecture.png)
+
+GazeSAM keeps the FastSAM-s network (the YOLOv8s-seg architecture, 11.8 M parameters) and fine-tunes it for one class, the pupil. A 320 × 320 eye crop passes through a convolutional backbone that halves the resolution five times, a PAN-FPN neck that fuses the 40², 20² and 10² feature maps, and a decoupled head. At each cell of the three maps (2,100 candidates in all) the head predicts a box, a pupil score and 32 mask coefficients, while a proto branch turns P3 into 32 prototype masks of 80 × 80. For the selected candidate, the pupil mask is the sigmoid of its coefficients times the prototypes, kept inside its box and thresholded at 0.5; the mask centroid is the pupil center that indexes the GazeField. In the released INT8 model every convolution is quantized (static ONNX Runtime post-training quantization, per-channel weights); the prototype upsampling and the mask assembly run in FP32. The prototypes, coefficients and mask in the figure are outputs of the released model on a synthetic eye image; [`media/make_gazesam_architecture.py`](media/make_gazesam_architecture.py) redraws it.
+
 ### Studies
 
 The paper evaluates GazeField with 20 participants in three studies.
