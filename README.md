@@ -31,7 +31,7 @@ Most eye trackers on glasses map pupil position to gaze with a regression fitted
 
 *Schematic with synthetic geometry. (1) The glasses slip down the nose. (2) The eye cameras sit on the frame, so the eye moves in the eye-camera image (dashed: before the slip), and the gaze estimate (4, red dot) moves off the target. (3) A nod-and-shake with the eyes on one point makes the pupil sweep a cross; its center (red +) against the template center (green ×) gives the shift **t**. Translating the field by **t** brings the estimate back onto the target while the glasses stay where they slipped.*
 
-**3. GazeSAM makes it real time.** Pupil centers at run time come from GazeSAM, a learned pupil segmenter from the Segment Anything family: FastSAM-s fine-tuned on SAM 2 pupil masks, with the backbone selectively quantized to INT8 and the segmentation head kept in FP32. Each pupil center indexes the GazeField by bilinear interpolation, and the two eyes are fused by their support.
+**3. GazeSAM makes it real time.** Pupil centers at run time come from GazeSAM, a learned pupil segmenter from the Segment Anything family: FastSAM-s fine-tuned on SAM 2 pupil masks, with every convolution quantized to INT8, including those in the segmentation head, and the upsampling and mask assembly kept in FP32. Each pupil center indexes the GazeField by bilinear interpolation, and the two eyes are fused by their support.
 
 The two animations are schematics; [`media/make_idea_animations.py`](media/make_idea_animations.py) regenerates them.
 
