@@ -134,9 +134,9 @@ Training time: **0.728 hours** (~44 minutes)
 
 ### Why "Selective"?
 
-Standard INT8 PTQ quantizes every layer. For segmentation models, the segmentation head produces high-precision prototype masks and coefficient vectors. Quantizing these to INT8 corrupts fine boundary details of small objects.
+Standard INT8 PTQ quantizes every layer. Here only the `Conv` layers are quantized (>90% of FLOPs). In the released model that is all 76 of them, including those in the segmentation head and the prototype branch.
 
-**Solution:** Quantize only `Conv` layers (>90% of FLOPs) while keeping the Segment head, prototype head, and NMS in FP32.
+No other operator is quantized: the activation functions, the upsampling (including the transposed convolution in the prototype branch), the mask assembly and NMS stay in FP32.
 
 ### Quantization Formula
 
