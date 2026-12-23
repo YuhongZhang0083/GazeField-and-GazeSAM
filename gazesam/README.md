@@ -48,6 +48,10 @@ Stage 4: Inference
 
 ### Architecture
 
+![GazeSAM network](../media/gazesam_architecture.png)
+
+The figure is drawn by [`media/make_gazesam_architecture.py`](../media/make_gazesam_architecture.py) from the released ONNX model.
+
 - **Model:** FastSAM-s (YOLOv8-Seg Small variant)
 - **Parameters:** 11,790,483 (11.8M)
 - **Layers:** 261 (195 fused)
